@@ -347,6 +347,18 @@ def ensure_webhook() -> None:
     logger.info("setWebhook -> %s", result.get("ok"))
 
 
+# UAT only: the test rosters cover fixed past months, and the bot never lets a
+# volunteer pick a date before "today". Setting TEST_TODAY=YYYY-MM-DD makes the
+# bot treat that day as today (calendar floor, Today/Tomorrow buttons, typed
+# shortcuts). Unset -- as on the live bot -- it is always the real date.
+_TEST_TODAY_RAW = os.environ.get("TEST_TODAY", "").strip()
+_TEST_TODAY = datetime.date.fromisoformat(_TEST_TODAY_RAW) if _TEST_TODAY_RAW else None
+
+
+def _today() -> "datetime.date":
+    return _TEST_TODAY or datetime.date.today()
+
+
 def _tag(text):
     return f"<b>[{ENV_LABEL}]</b> {text}" if ENV_LABEL else text
 
@@ -428,7 +440,7 @@ def build_calendar_kb(year: int, month: int, min_date: "datetime.date | None" = 
     label with a no-op callback; everything else is tappable.
     """
     weeks = calendar.Calendar(firstweekday=6).monthdayscalendar(year, month)
-    today = datetime.date.today()
+    today = _today()
     floor = max(today, min_date) if min_date else today
 
     prev_y, prev_m = _shift_month(year, month, -1)
@@ -520,7 +532,8 @@ def ask_entry_choice(chat_id):
     ]
     if cancel_enabled():
         rows.append([("↩️ I can come after all", "entry:cancel")])
-    send_message(chat_id, "What's this for?", kb(rows))
+    note = f"\n<i>Test mode: today is treated as {_TEST_TODAY.strftime('%a %b %d, %Y')}.</i>" if _TEST_TODAY else ""
+    send_message(chat_id, "What's this for?" + note, kb(rows))
 
 
 def ask_cancel_start(chat_id):
@@ -592,9 +605,9 @@ def try_quick_absence(text: str) -> "datetime.date | None":
     """
     t = text.lower()
     if "tomorrow" in t:
-        day = datetime.date.today() + datetime.timedelta(days=1)
+        day = _today() + datetime.timedelta(days=1)
     elif "today" in t:
-        day = datetime.date.today()
+        day = _today()
     else:
         return None
     if not any(k in t for k in _QUICK_ABSENCE_TRIGGERS):
@@ -611,7 +624,7 @@ def ask_absence_start(chat_id):
 
 
 def ask_single_day(chat_id, u):
-    today = datetime.date.today()
+    today = _today()
     u["cal_year"], u["cal_month"] = today.year, today.month
     send_message(
         chat_id,
@@ -621,7 +634,7 @@ def ask_single_day(chat_id, u):
 
 
 def ask_first_day(chat_id, u):
-    today = datetime.date.today()
+    today = _today()
     u["cal_year"], u["cal_month"] = today.year, today.month
     u.pop("_range_start", None)
     send_message(
@@ -635,7 +648,7 @@ def ask_last_day(chat_id, u, min_date=None):
     if min_date:
         year, month = min_date.year, min_date.month
     else:
-        today = datetime.date.today()
+        today = _today()
         year, month = today.year, today.month
     u["cal_year"], u["cal_month"] = year, month
     label = f" (on or after {_fmt_date(min_date)})" if min_date else ""
@@ -997,7 +1010,7 @@ def handle_callback(chat_id, u, data, from_user, message_id=None):
         return
 
     if kind == "sickday":
-        day = datetime.date.today() if value == "today" else datetime.date.today() + datetime.timedelta(days=1)
+        day = _today() if value == "today" else _today() + datetime.timedelta(days=1)
         u["answers"]["one_or_multiple"] = "Just one day"
         u["answers"]["single_day"] = _fmt_date(day)
         u["answers"]["part_of_day"] = PART_LABELS["full"]
