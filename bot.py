@@ -258,6 +258,19 @@ def get_user(chat_id) -> dict:
         return users.setdefault(chat_id, {"mode": "A"})
 
 
+def _range_start(u: dict):
+    """First day of a range being picked, as a date (None if not set)."""
+    raw = u.get("_range_start")
+    if not raw:
+        return None
+    if isinstance(raw, datetime.date):
+        return raw
+    try:
+        return datetime.date.fromisoformat(str(raw))
+    except ValueError:
+        return None
+
+
 def reset_answers(u: dict) -> None:
     u["step"] = "entry"
     u["answers"] = {}
@@ -1024,7 +1037,7 @@ def handle_callback(chat_id, u, data, from_user, message_id=None):
             y_str, m_str = val.split("-")
             year, month = int(y_str), int(m_str)
             u["cal_year"], u["cal_month"] = year, month
-            min_date = u.get("_range_start") if u.get("step") == "last_day" else None
+            min_date = _range_start(u) if u.get("step") == "last_day" else None
             if message_id:
                 edit_markup(chat_id, message_id, build_calendar_kb(year, month, min_date=min_date))
             return
@@ -1038,7 +1051,10 @@ def handle_callback(chat_id, u, data, from_user, message_id=None):
                 after_single_day(chat_id, u)
                 return
             if step == "first_day":
-                u["_range_start"] = picked
+                # Stored as text, not a date object: the whole user table is saved
+                # as JSON after every update, and a date object in it made that
+                # save fail for EVERYONE until this range was finished.
+                u["_range_start"] = picked.isoformat()
                 u["answers"]["first_day"] = _fmt_date(picked)
                 u["step"] = "last_day"
                 u["cal_year"], u["cal_month"] = picked.year, picked.month
@@ -1053,7 +1069,7 @@ def handle_callback(chat_id, u, data, from_user, message_id=None):
                     ask_last_day(chat_id, u, min_date=picked)
                 return
             if step == "last_day":
-                start = u.get("_range_start")
+                start = _range_start(u)
                 if start and picked < start:
                     return
                 u["answers"]["last_day"] = _fmt_date(picked)
