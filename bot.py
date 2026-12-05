@@ -173,6 +173,7 @@ FIELD_IDS = {
 
 # Must match the option text on the form exactly.
 REQUEST_CANCEL = "Call back in (cancel my absence)"
+REQUEST_ABSENCE = "Report an absence"
 
 # Optional override, e.g. FIELD_IDS_JSON='{"side":"r...","phone":"r..."}'.
 # Only the keys given are replaced; unknown keys are rejected at startup so a
@@ -427,6 +428,19 @@ def _fmt_date(d: "datetime.date") -> str:
     return f"{d.month}/{d.day}/{d.year}"
 
 
+def _nice(d) -> str:
+    """Date as people say it: 'Wed, Nov 25'. Accepts a date or the M/D/YYYY
+    text stored in answers. The year is added only when it is not this year."""
+    if isinstance(d, str):
+        try:
+            m, day, y = (int(x) for x in d.split("/"))
+            d = datetime.date(y, m, day)
+        except ValueError:
+            return d
+    text = f"{d.strftime('%a')}, {d.strftime('%b')} {d.day}"
+    return text if d.year == _today().year else f"{text}, {d.year}"
+
+
 def _shift_month(year: int, month: int, delta: int):
     idx = year * 12 + (month - 1) + delta
     return idx // 12, idx % 12 + 1
@@ -527,13 +541,18 @@ def cancel_enabled() -> bool:
 
 def ask_entry_choice(chat_id):
     rows = [
-        [("🤒 Calling out today/tomorrow", "entry:sick")],
-        [("📅 Planning ahead", "entry:planned")],
+        [("🤒 Can't come today or tomorrow", "entry:sick")],
+        [("📅 Away on a later date", "entry:planned")],
     ]
     if cancel_enabled():
         rows.append([("↩️ I can come after all", "entry:cancel")])
+    u = get_user(chat_id)
+    who = ""
+    if u.get("first_name") and u.get("side") in SIDE_LABELS:
+        name = html.escape(f"{u['first_name']} {u.get('last_name', '')}".strip(), quote=False)
+        who = f"\n<i>Reporting as {name}, {SIDE_LABELS[u['side']]}. Not you? Send /profile</i>"
     note = f"\n<i>Test mode: today is treated as {_TEST_TODAY.strftime('%a %b %d, %Y')}.</i>" if _TEST_TODAY else ""
-    send_message(chat_id, "What's this for?" + note, kb(rows))
+    send_message(chat_id, "What do you need to do?" + who + note, kb(rows))
 
 
 def ask_cancel_start(chat_id):
@@ -618,7 +637,7 @@ def try_quick_absence(text: str) -> "datetime.date | None":
 def ask_absence_start(chat_id):
     send_message(
         chat_id,
-        "Got it. Now the absence itself -- one day, or multiple days?",
+        "One day, or multiple days?",
         kb([[("Just one day", "days:one"), ("Multiple days", "days:multi")]]),
     )
 
@@ -651,7 +670,7 @@ def ask_last_day(chat_id, u, min_date=None):
         today = _today()
         year, month = today.year, today.month
     u["cal_year"], u["cal_month"] = year, month
-    label = f" (on or after {_fmt_date(min_date)})" if min_date else ""
+    label = f" (on or after {_nice(min_date)})" if min_date else ""
     send_message(
         chat_id,
         f"And the last day?{label} Tap a date:",
@@ -688,37 +707,55 @@ def ask_reason(chat_id):
 def summary_text(u: dict) -> str:
     a = u["answers"]
     side_label = SIDE_LABELS[u["side"]]
-    if a["one_or_multiple"] == "Just one day":
-        dates = a["single_day"]
-    else:
-        dates = f"{a['first_day']} to {a['last_day']}"
-    part = a.get("part_of_day") or ""
-    if part == PART_LABELS["after"]:
-        part = f"{part} ({a.get('time_text', '')})"
-    part_line = f"Part of day: {part}\n" if part else ""
+    one = a["one_or_multiple"] == "Just one day"
+    dates = _nice(a["single_day"]) if one else f"{_nice(a['first_day'])} to {_nice(a['last_day'])}"
+    who = f"{html.escape(u['first_name'], quote=False)} {html.escape(u['last_name'], quote=False)} · {side_label}"
     if u.get("_cancel"):
         return (
-            f"<b>Please confirm -- CALL BACK IN</b>\n"
-            f"{u['first_name']} {u['last_name']} · {side_label}\n"
-            f"Cancelling my absence for: {dates}\n\n"
-            f"You'll be marked available again for those dates."
+            f"<b>Calling back in</b>\n"
+            f"{who}\n"
+            f"📅 {dates}\n\n"
+            f"You'll be marked available again for {'that day' if one else 'those days'}."
         )
-    reason = a.get("reason") or "(none given)"
+    part = a.get("part_of_day") or ""
+    if part == PART_LABELS["after"]:
+        part = f"Available from {html.escape(a.get('time_text', ''), quote=False)}"
+    when = f"{dates} · {part}" if part else dates
+    reason = a.get("reason") or ""
+    reason_line = f"📝 {html.escape(reason, quote=False)}\n" if reason else ""
+    mode_line = "\nMode: Direct submit" if u.get("mode") == "B" else ""
     return (
-        f"<b>Please confirm</b>\n"
-        f"{u['first_name']} {u['last_name']} · {side_label}\n"
-        f"Dates: {dates}\n"
-        f"{part_line}"
-        f"Reason: {reason}\n\n"
-        f"Mode: {'Prefilled link' if u['mode'] == 'A' else 'Direct submit'}"
-    )
+        f"<b>Reporting an absence</b>\n"
+        f"{who}\n"
+        f"📅 {when}\n"
+        f"{reason_line}"
+        f"{mode_line}"
+    ).rstrip()
 
 
 def ask_confirm(chat_id, u):
+    if u.get("mode") == "B":
+        send_message(
+            chat_id,
+            summary_text(u),
+            kb([[("Submit ➜", "confirm:yes"), ("Start over", "confirm:no")]]),
+        )
+        return
+    # Prefilled-link mode: the button opens the form directly, so there is no
+    # separate "here is your link" message to find and tap.
+    markup = {
+        "inline_keyboard": [
+            [{"text": "✅ Open form to submit", "url": build_prefill_url(u)}],
+            [{"text": "Start over", "callback_data": "confirm:no"}],
+        ]
+    }
     send_message(
         chat_id,
-        summary_text(u),
-        kb([[("Open form and submit ➜", "confirm:yes"), ("Start over", "confirm:no")]]),
+        summary_text(u)
+        + "\n\n<b>Last step:</b> tap the button, check the form, then press "
+        "<b>Submit</b> in the form. Nothing is sent until you do."
+        "\n<i>If the form asks about a previous draft, tap New draft.</i>",
+        markup,
     )
 
 
@@ -768,8 +805,9 @@ def build_prefill_url(u: dict) -> str:
         params[FIELD_IDS["last_day"]] = a["last_day"]
     if a.get("reason"):
         params[FIELD_IDS["reason"]] = a["reason"]
-    if u.get("_cancel") and cancel_enabled():
-        params[FIELD_IDS["request_type"]] = _choice(REQUEST_CANCEL)
+    if cancel_enabled():
+        # Always say which it is, so the form's first question is never blank.
+        params[FIELD_IDS["request_type"]] = _choice(REQUEST_CANCEL if u.get("_cancel") else REQUEST_ABSENCE)
     # quote_via=quote (not the default quote_plus) is required: this form
     # only recognizes %20 for spaces inside a prefill value, not '+'.
     # Confirmed 8/15/2026 -- a '+'-encoded link left every choice question
@@ -1060,7 +1098,7 @@ def handle_callback(chat_id, u, data, from_user, message_id=None):
             if step == "single_day":
                 u["answers"]["single_day"] = _fmt_date(picked)
                 if message_id:
-                    edit_message(chat_id, message_id, f"📅 {'Back in' if u.get('_cancel') else 'Away'} on <b>{_fmt_date(picked)}</b>")
+                    edit_message(chat_id, message_id, f"📅 {'Back in' if u.get('_cancel') else 'Away'} on <b>{_nice(picked)}</b>")
                 after_single_day(chat_id, u)
                 return
             if step == "first_day":
@@ -1075,7 +1113,7 @@ def handle_callback(chat_id, u, data, from_user, message_id=None):
                     edit_message(
                         chat_id,
                         message_id,
-                        f"First day: <b>{_fmt_date(picked)}</b>\nNow tap your last day:",
+                        f"First day: <b>{_nice(picked)}</b>\nNow tap your last day:",
                         build_calendar_kb(picked.year, picked.month, min_date=picked),
                     )
                 else:
@@ -1088,7 +1126,7 @@ def handle_callback(chat_id, u, data, from_user, message_id=None):
                 u["answers"]["last_day"] = _fmt_date(picked)
                 u["answers"]["part_of_day"] = ""
                 if message_id:
-                    label = f"{_fmt_date(start)} to {_fmt_date(picked)}" if start else _fmt_date(picked)
+                    label = f"{_nice(start)} to {_nice(picked)}" if start else _nice(picked)
                     edit_message(chat_id, message_id, f"📅 {'Back in' if u.get('_cancel') else 'Away'} <b>{label}</b>")
                 u.pop("_range_start", None)
                 after_dates(chat_id, u)
@@ -1165,7 +1203,7 @@ def _collapse_tapped(chat_id, cq: dict) -> None:
         if not text or not label:
             edit_markup(chat_id, message_id, {"inline_keyboard": []})
             return
-        edit_message(chat_id, message_id, f"{html.escape(text)}\n➜ <b>{html.escape(label)}</b>")
+        edit_message(chat_id, message_id, f"{html.escape(text, quote=False)}\n➜ <b>{html.escape(label, quote=False)}</b>")
     except Exception:  # never let tidying break the conversation
         logging.exception("collapse failed")
 
