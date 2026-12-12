@@ -85,14 +85,20 @@ alongside the original flow rather than replacing it:
 """
 
 import calendar
+import csv
 import datetime
+import email.utils
 import hashlib
 import hmac
 import html
 import json
 import logging
+import io
 import os
+import re
+import secrets
 import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -169,6 +175,11 @@ FIELD_IDS = {
     # means the form has no such question, and the bot hides "Call back in".
     # The UAT environment supplies the id through FIELD_IDS_JSON.
     "request_type": "",
+    # v2 confirmation (WP-A): the hidden "Reference code (filled
+    # automatically)" question. Empty means no reference code is added to the
+    # link and nothing about request tracking is active. Supplied through
+    # FIELD_IDS_JSON, e.g. {"ref":"r..."}.
+    "ref": "",
 }
 
 # Must match the option text on the form exactly.
@@ -185,6 +196,25 @@ if _field_override:
     if _unknown:
         raise RuntimeError(f"FIELD_IDS_JSON has unknown keys: {sorted(_unknown)}")
     FIELD_IDS.update(_parsed)
+
+# v2 confirmation + My absences (WP-A). All off unless their env is set.
+FLOW_RESULT_SECRET = os.environ.get("FLOW_RESULT_SECRET", "").strip()
+RESULT_FEED_URL = os.environ.get("RESULT_FEED_URL", "").strip()
+SHOW_MY_ABSENCES = os.environ.get("SHOW_MY_ABSENCES", "").strip() == "1"
+RECEIPT_LINK_HINT = os.environ.get("RECEIPT_LINK_HINT", "").strip() == "1"
+RESULT_PATH = "/flow-result"
+# GET variant for the Power Automate RSS connector ("List all RSS feed items"),
+# the only standard connector that can reach a URL on this tenant. Independent
+# of FLOW_RESULT_SECRET; the reference code in the URL is the capability.
+FLOW_RESULT_RSS = os.environ.get("FLOW_RESULT_RSS", "").strip() == "1"
+RSS_PATH = "/flow-result-rss"
+_RSS_REF_RE = re.compile(r"^[A-Za-z0-9_-]{6,40}$")
+_RSS_STATUSES = ("Applied", "NeedsReview", "Pending")
+_RSS_KINDS = ("absence", "back_in")
+FEED_POLL_SECONDS = 60
+FEED_TIMEOUT_SECONDS = 10
+MAX_REQUESTS_PER_USER = 30
+RECEIPT_WINDOW = datetime.timedelta(hours=24)
 
 SIDE_LABELS = {"e": "E-Side (Bhaiyo)", "i": "I-Side (Bheno)"}
 PART_LABELS = {
@@ -231,6 +261,7 @@ def load_users() -> None:
             raw = json.load(f)
         with _lock:
             users = {int(k): v for k, v in raw.items()}
+        rebuild_ref_index()
         logger.info("Loaded %d saved user(s) from %s", len(users), STATE_FILE)
     except FileNotFoundError:
         logger.info("No saved state file at %s yet -- starting fresh.", STATE_FILE)
@@ -243,7 +274,8 @@ def save_users() -> None:
     disk. Called after every update is processed. Never raises -- a save
     failure should not take the bot down mid-conversation."""
     try:
-        with _lock:
+        # _req_lock too: flow results can arrive on another thread.
+        with _req_lock, _lock:
             snapshot = json.dumps({str(k): v for k, v in users.items()})
         os.makedirs(DATA_DIR, exist_ok=True)
         tmp_path = STATE_FILE + ".tmp"
@@ -252,6 +284,22 @@ def save_users() -> None:
         os.replace(tmp_path, STATE_FILE)
     except Exception as exc:  # noqa: BLE001
         logger.error("Failed to save state to %s: %s", STATE_FILE, exc)
+
+
+# Reference code -> chat id, for matching flow results back to a volunteer.
+# Not saved separately: rebuilt from each user's "requests" list on load, so
+# the state file keeps its existing shape ({chat_id: user}).
+_ref_index: dict = {}
+_req_lock = threading.RLock()
+
+
+def rebuild_ref_index() -> None:
+    with _req_lock:
+        _ref_index.clear()
+        for chat_id, u in users.items():
+            for r in u.get("requests") or []:
+                if r.get("ref"):
+                    _ref_index[r["ref"]] = chat_id
 
 
 def get_user(chat_id) -> dict:
@@ -276,6 +324,7 @@ def reset_answers(u: dict) -> None:
     u["step"] = "entry"
     u["answers"] = {}
     u.pop("_cancel", None)
+    u.pop("_cancels", None)
     u.pop("_range_start", None)
     u.pop("cal_year", None)
     u.pop("cal_month", None)
@@ -356,8 +405,37 @@ _TEST_TODAY_RAW = os.environ.get("TEST_TODAY", "").strip()
 _TEST_TODAY = datetime.date.fromisoformat(_TEST_TODAY_RAW) if _TEST_TODAY_RAW else None
 
 
+def _eastern_now() -> "datetime.datetime":
+    """Current time in US Eastern. The server clock is UTC, so date.today()
+    rolled over to tomorrow at 7 or 8 PM ET. Uses zoneinfo when the image has
+    tz data; otherwise applies the US DST rule by hand (2nd Sunday of March
+    to 1st Sunday of November, 2 AM local)."""
+    utc_now = datetime.datetime.now(datetime.timezone.utc)
+    try:
+        from zoneinfo import ZoneInfo
+
+        return utc_now.astimezone(ZoneInfo("America/New_York"))
+    except Exception:  # noqa: BLE001 -- no tz database in the image
+        return _eastern_by_rule(utc_now)
+
+
+def _eastern_by_rule(utc_now: "datetime.datetime") -> "datetime.datetime":
+    y = utc_now.year
+
+    def nth_sunday(month, n):
+        d = datetime.date(y, month, 1)
+        d += datetime.timedelta(days=(6 - d.weekday()) % 7)
+        return d + datetime.timedelta(weeks=n - 1)
+
+    # DST starts 2 AM EST (= 07:00 UTC), ends 2 AM EDT (= 06:00 UTC).
+    start = datetime.datetime.combine(nth_sunday(3, 2), datetime.time(7), datetime.timezone.utc)
+    end = datetime.datetime.combine(nth_sunday(11, 1), datetime.time(6), datetime.timezone.utc)
+    offset = -4 if start <= utc_now < end else -5
+    return utc_now.astimezone(datetime.timezone(datetime.timedelta(hours=offset)))
+
+
 def _today() -> "datetime.date":
-    return _TEST_TODAY or datetime.date.today()
+    return _TEST_TODAY or _eastern_now().date()
 
 
 def _tag(text):
@@ -546,6 +624,8 @@ def ask_entry_choice(chat_id):
     ]
     if cancel_enabled():
         rows.append([("↩️ I can come after all", "entry:cancel")])
+    if SHOW_MY_ABSENCES:
+        rows.append([("🗓 My absences", "mine:list")])
     u = get_user(chat_id)
     who = ""
     if u.get("first_name") and u.get("side") in SIDE_LABELS:
@@ -743,18 +823,25 @@ def ask_confirm(chat_id, u):
         return
     # Prefilled-link mode: the button opens the form directly, so there is no
     # separate "here is your link" message to find and tap.
+    ref = new_request(chat_id, u)
     markup = {
         "inline_keyboard": [
-            [{"text": "✅ Open form to submit", "url": build_prefill_url(u)}],
+            [{"text": "✅ Open form to submit", "url": build_prefill_url(u, ref)}],
             [{"text": "Start over", "callback_data": "confirm:no"}],
         ]
     }
+    hint = ""
+    if RECEIPT_LINK_HINT and ref:
+        # Telegram cannot show text below a button, so this is the message's
+        # last line, which sits right above the button.
+        hint = "\n<i>After Submit, tap Back to Telegram on the thank-you page to get a receipt.</i>"
     send_message(
         chat_id,
         summary_text(u)
         + "\n\n<b>Last step:</b> tap the button, check the form, then press "
         "<b>Submit</b> in the form. Nothing is sent until you do."
-        "\n<i>If the form asks about a previous draft, tap New draft.</i>",
+        "\n<i>If the form asks about a previous draft, tap New draft.</i>"
+        + hint,
         markup,
     )
 
@@ -778,7 +865,7 @@ def _choice(value: str) -> str:
     return json.dumps(value)
 
 
-def build_prefill_url(u: dict) -> str:
+def build_prefill_url(u: dict, ref: "str | None" = None) -> str:
     a = u["answers"]
     params = {
         FIELD_IDS["side"]: _choice(SIDE_LABELS[u["side"]]),
@@ -808,6 +895,9 @@ def build_prefill_url(u: dict) -> str:
     if cancel_enabled():
         # Always say which it is, so the form's first question is never blank.
         params[FIELD_IDS["request_type"]] = _choice(REQUEST_CANCEL if u.get("_cancel") else REQUEST_ABSENCE)
+    if ref and ref_enabled():
+        # Hidden helper: plain text question, never shown in Telegram.
+        params[FIELD_IDS["ref"]] = ref
     # quote_via=quote (not the default quote_plus) is required: this form
     # only recognizes %20 for spaces inside a prefill value, not '+'.
     # Confirmed 8/15/2026 -- a '+'-encoded link left every choice question
@@ -815,8 +905,445 @@ def build_prefill_url(u: dict) -> str:
     return FORM_BASE_URL + "&" + urllib.parse.urlencode(params, quote_via=urllib.parse.quote)
 
 
+# --------------------------------------------------------------------------
+# v2 confirmation: reference codes, receipts, flow results (WP-A)
+# --------------------------------------------------------------------------
+#
+# When FIELD_IDS has a "ref" question id, every pre-filled link carries a
+# random 10-character reference code, and the bot keeps a small record of the
+# request under that code (users[chat]["requests"], newest last, max 30). The
+# code itself is never shown in Telegram.
+#
+# Record statuses: opened (link made) -> sent (volunteer came back through the
+# thank-you page, /start sent) -> applied | pending | review (flow result),
+# and an absence becomes cancelled when a call-back-in started from
+# My absences comes back Applied.
+
+_RESULT_STATUS = {"applied": "Applied", "needsreview": "NeedsReview", "pending": "Pending"}
+_STATUS_AFTER_RESULT = {"Applied": "applied", "NeedsReview": "review", "Pending": "pending"}
+_PART_SHORT = {
+    PART_LABELS["full"]: "Full day",
+    PART_LABELS["am"]: "AM",
+    PART_LABELS["pm"]: "PM",
+}
+MY_STATUS_LABELS = {
+    "sent": "Sent",
+    "applied": "On the schedule",
+    "pending": "Waiting for that month's schedule",
+    "review": "A coordinator is checking",
+    "cancelled": "Cancelled",
+}
+
+
+def ref_enabled() -> bool:
+    return bool(FIELD_IDS.get("ref"))
+
+
+def _parse_mdy(text) -> "datetime.date | None":
+    try:
+        m, d, y = (int(x) for x in str(text).split("/"))
+        return datetime.date(y, m, d)
+    except (TypeError, ValueError):
+        return None
+
+
+def _utcnow() -> "datetime.datetime":
+    return datetime.datetime.now(datetime.timezone.utc)
+
+
+def _new_ref() -> str:
+    while True:
+        ref = secrets.token_urlsafe(8)[:10]
+        if ref not in _ref_index:
+            return ref
+
+
+def request_summary(u: dict) -> str:
+    """One line, e.g. 'Sat, Dec 20 · AM' or 'Sat, Dec 20 to Tue, Dec 23'."""
+    a = u.get("answers") or {}
+    if a.get("one_or_multiple") == "Just one day":
+        text = _nice(a.get("single_day", ""))
+        if not u.get("_cancel"):
+            part = a.get("part_of_day") or ""
+            if part == PART_LABELS["after"]:
+                short = f"after {a.get('time_text', '').strip()}".strip()
+            else:
+                short = _PART_SHORT.get(part, part)
+            if short:
+                text = f"{text} · {short}"
+        return text
+    return f"{_nice(a.get('first_day', ''))} to {_nice(a.get('last_day', ''))}"
+
+
+def new_request(chat_id, u: dict) -> "str | None":
+    """Make a reference code and remember the request. None when the form has
+    no reference question configured (then nothing is stored)."""
+    if not ref_enabled():
+        return None
+    a = u.get("answers") or {}
+    one = a.get("one_or_multiple") == "Just one day"
+    first = _parse_mdy(a.get("single_day") if one else a.get("first_day"))
+    last = _parse_mdy(a.get("single_day") if one else a.get("last_day"))
+    with _req_lock:
+        ref = _new_ref()
+        rec = {
+            "ref": ref,
+            "kind": "back_in" if u.get("_cancel") else "absence",
+            "one_or_multiple": a.get("one_or_multiple", ""),
+            "single_day": a.get("single_day", "") if one else "",
+            "first_day": "" if one else a.get("first_day", ""),
+            "last_day": "" if one else a.get("last_day", ""),
+            "part_of_day": a.get("part_of_day", "") or "",
+            "time_text": a.get("time_text", "") or "",
+            "first": first.isoformat() if first else "",
+            "last": last.isoformat() if last else "",
+            "summary": request_summary(u),
+            "created": _utcnow().isoformat(timespec="seconds"),
+            "status": "opened",
+            "seen": [],
+        }
+        if u.get("_cancel") and u.get("_cancels"):
+            rec["cancels"] = u["_cancels"]
+        reqs = u.setdefault("requests", [])
+        reqs.append(rec)
+        _ref_index[ref] = chat_id
+        while len(reqs) > MAX_REQUESTS_PER_USER:
+            # Drop the oldest never-sent link first, else the oldest record.
+            idx = next((i for i, r in enumerate(reqs) if r.get("status") == "opened"), 0)
+            dropped = reqs.pop(idx)
+            _ref_index.pop(dropped.get("ref"), None)
+    return ref
+
+
+def _created(rec) -> "datetime.datetime | None":
+    try:
+        dt = datetime.datetime.fromisoformat(rec.get("created", ""))
+    except (TypeError, ValueError):
+        return None
+    return dt if dt.tzinfo else dt.replace(tzinfo=datetime.timezone.utc)
+
+
+def mark_latest_sent(u: dict) -> "dict | None":
+    """/start sent: the newest 'opened' request under 24 h old becomes 'sent'."""
+    now = _utcnow()
+    with _req_lock:
+        for rec in reversed(u.get("requests") or []):
+            if rec.get("status") != "opened":
+                continue
+            created = _created(rec)
+            if created and now - created <= RECEIPT_WINDOW:
+                rec["status"] = "sent"
+                return rec
+            return None  # newest open link is too old; don't reach further back
+    return None
+
+
+def receipt_text(rec) -> str:
+    return (
+        f"Got it. Your request for {html.escape(rec.get('summary', ''), quote=False)} "
+        "was sent to the seva coordinators. I'll message you here when the "
+        "schedule is updated."
+    )
+
+
+def result_text(kind: str, status: str, summary: str) -> str:
+    s = html.escape(summary, quote=False)
+    if kind == "back_in":
+        if status == "Applied":
+            return f"✅ You're back on the schedule for {s}. See you then!"
+        return f"👀 We got your request to come in on {s}. A coordinator will confirm."
+    if status == "Applied":
+        return f"✅ You're marked off for {s}. Thank you for letting us know."
+    if status == "Pending":
+        return (
+            "📌 Saved. The schedule for those dates isn't loaded yet, so you'll "
+            "be marked off automatically when it is."
+        )
+    return (
+        f"👀 We got your request for {s}, but a coordinator needs to check it. "
+        "You don't need to do anything."
+    )
+
+
+def _normalize_status(value) -> "str | None":
+    key = str(value or "").replace(" ", "").replace("_", "").strip().lower()
+    return _RESULT_STATUS.get(key)
+
+
+def apply_result(payload) -> bool:
+    """One flow result -> at most one Telegram message. Idempotent per
+    ref + status. Unknown codes and unknown statuses are ignored. Returns True
+    when a message was sent."""
+    if not isinstance(payload, dict):
+        return False
+    ref = str(payload.get("ref") or "").strip()
+    status = _normalize_status(payload.get("status"))
+    if not ref or not status:
+        return False
+    with _req_lock:
+        chat_id = _ref_index.get(ref)
+        if chat_id is None:
+            logger.info("Flow result for unknown reference code ignored")
+            return False
+        u = users.get(chat_id) or {}
+        reqs = u.get("requests") or []
+        rec = next((r for r in reqs if r.get("ref") == ref), None)
+        if rec is None:
+            return False
+        seen = rec.setdefault("seen", [])
+        if status in seen:
+            return False
+        seen.append(status)
+        kind = rec.get("kind") or ("back_in" if payload.get("kind") == "back_in" else "absence")
+        if rec.get("status") in ("applied", "cancelled") and status != "Applied":
+            # Never move a finished request backwards (e.g. a late Pending).
+            return False
+        rec["status"] = _STATUS_AFTER_RESULT[status]
+        rec["rows"] = payload.get("rows")
+        if kind == "back_in" and status == "Applied" and rec.get("cancels"):
+            target = next((r for r in reqs if r.get("ref") == rec["cancels"]), None)
+            if target is not None and target.get("kind") == "absence":
+                target["status"] = "cancelled"
+        text = result_text(kind, status, rec.get("summary", ""))
+    send_message(chat_id, text)
+    return True
+
+
+def apply_results(items) -> int:
+    if isinstance(items, dict):
+        items = [items]
+    sent = 0
+    for item in items or []:
+        try:
+            if apply_result(item):
+                sent += 1
+        except Exception:  # noqa: BLE001 -- one bad row must not stop the rest
+            logger.exception("Applying a flow result failed")
+    if sent:
+        save_users()
+    return sent
+
+
+_FEED_COLUMNS = ("ref", "status", "kind", "rows", "note")
+
+
+def parse_feed(body: bytes) -> list:
+    """JSON array of payloads, or CSV with columns ref,status,kind,rows,note
+    (header row optional)."""
+    text = body.decode("utf-8-sig", errors="replace").strip()
+    if not text:
+        return []
+    if text[0] in "[{":
+        data = json.loads(text)
+        if isinstance(data, dict):
+            data = [data]
+        return [d for d in data if isinstance(d, dict)]
+    rows = [r for r in csv.reader(io.StringIO(text)) if any(c.strip() for c in r)]
+    if not rows:
+        return []
+    header = [c.strip().lower() for c in rows[0]]
+    if "ref" in header and "status" in header:
+        cols, rows = header, rows[1:]
+    else:
+        cols = list(_FEED_COLUMNS)
+    out = []
+    for r in rows:
+        item = {cols[i]: r[i].strip() for i in range(min(len(cols), len(r)))}
+        try:
+            item["rows"] = int(item.get("rows") or 0)
+        except ValueError:
+            item["rows"] = 0
+        out.append(item)
+    return out
+
+
+def poll_feed_once() -> int:
+    if not RESULT_FEED_URL:
+        return 0
+    try:
+        req = urllib.request.Request(RESULT_FEED_URL, headers={"User-Agent": "vs-absence-bot"})
+        with urllib.request.urlopen(req, timeout=FEED_TIMEOUT_SECONDS) as resp:
+            body = resp.read(2_000_000)
+        return apply_results(parse_feed(body))
+    except Exception as exc:  # noqa: BLE001 -- the poller must never crash
+        logger.error("Result feed poll failed: %s", type(exc).__name__)
+        return 0
+
+
+def feed_loop() -> None:
+    while True:
+        poll_feed_once()
+        time.sleep(FEED_POLL_SECONDS)
+
+
+def handle_flow_result(raw: bytes, secret_header) -> "tuple[int, bytes]":
+    """POST /flow-result. Returns (HTTP status, body)."""
+    given = (secret_header or "").encode("utf-8", errors="replace")
+    if not FLOW_RESULT_SECRET or not hmac.compare_digest(given, FLOW_RESULT_SECRET.encode()):
+        return 403, b'{"ok":false}'
+    try:
+        payload = json.loads(raw.decode("utf-8-sig"))
+    except Exception:  # noqa: BLE001
+        return 400, b'{"ok":false,"error":"bad json"}'
+    if not isinstance(payload, (dict, list)):
+        return 400, b'{"ok":false,"error":"bad json"}'
+    apply_results(payload)
+    return 200, b'{"ok":true}'
+
+
+def rss_body(ref=None) -> bytes:
+    """Minimal RSS 2.0 document: one channel, exactly one item. Always the same
+    shape so the Power Automate RSS connector never fails on it."""
+    link = f"https://{PUBLIC_DOMAIN}" if PUBLIC_DOMAIN else "https://example.invalid"
+    guid = ref if ref else "none"
+    esc = lambda v: html.escape(v, quote=True)  # noqa: E731
+    return (
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<rss version="2.0"><channel>'
+        "<title>VS bot result</title>"
+        f"<link>{esc(link)}</link>"
+        "<description>ok</description>"
+        "<item><title>ok</title>"
+        f'<guid isPermaLink="false">{esc(guid)}</guid>'
+        f"<pubDate>{email.utils.formatdate(usegmt=True)}</pubDate>"
+        "</item></channel></rss>\n"
+    ).encode("utf-8")
+
+
+def handle_flow_result_rss(query: str, apply: bool = True) -> "tuple[int, bytes]":
+    """GET /flow-result-rss?ref=&status=&kind=&rows=&note=[&k=].
+    Always 200 + a valid feed, except 403 when FLOW_RESULT_SECRET is set and a
+    wrong k is given. Bad or unknown input is logged and otherwise ignored.
+    apply=False (HEAD) validates and answers but changes nothing."""
+    q = urllib.parse.parse_qs(query or "", keep_blank_values=True)
+    get = lambda name: (q.get(name) or [""])[0].strip()  # noqa: E731
+    ref, status, kind = get("ref"), get("status"), get("kind")
+    valid_ref = bool(_RSS_REF_RE.fullmatch(ref))
+    feed_ref = ref if valid_ref else None
+    if FLOW_RESULT_SECRET:
+        if "k" in q:
+            given = get("k").encode("utf-8", errors="replace")
+            if not hmac.compare_digest(given, FLOW_RESULT_SECRET.encode()):
+                logger.warning("RSS flow result: wrong k, 403")
+                return 403, b"forbidden\n"
+        else:
+            logger.info("RSS flow result: no k sent (accepted; ref is the capability)")
+    if not valid_ref or status not in _RSS_STATUSES or kind not in _RSS_KINDS:
+        logger.info(
+            "RSS flow result ignored: invalid input (ref_ok=%s status=%r kind=%r)",
+            valid_ref, status[:20], kind[:20],
+        )
+        return 200, rss_body(feed_ref)
+    try:
+        rows = int(get("rows") or 0)
+    except ValueError:
+        rows = 0
+    with _req_lock:
+        known = ref in _ref_index
+    if not known:
+        logger.info("RSS flow result for unknown reference code ignored")
+        return 200, rss_body(ref)
+    if apply:
+        apply_results([{"ref": ref, "status": status, "kind": kind, "rows": rows,
+                        "note": get("note")[:500]}])
+    return 200, rss_body(ref)
+
+
+# --------------------------------------------------------------------------
+# My absences (SHOW_MY_ABSENCES=1)
+# --------------------------------------------------------------------------
+
+
+def _short_dates(rec) -> str:
+    try:
+        first = datetime.date.fromisoformat(rec["first"])
+        last = datetime.date.fromisoformat(rec["last"])
+    except (KeyError, TypeError, ValueError):
+        return rec.get("summary", "")
+    if first == last:
+        return f"{first.strftime('%b')} {first.day}"
+    if (first.year, first.month) == (last.year, last.month):
+        return f"{first.strftime('%b')} {first.day}–{last.day}"
+    return f"{first.strftime('%b')} {first.day}–{last.strftime('%b')} {last.day}"
+
+
+def upcoming_absences(u: dict) -> list:
+    today = _today()
+    out = []
+    for r in u.get("requests") or []:
+        if r.get("kind") != "absence" or r.get("status") not in MY_STATUS_LABELS:
+            continue
+        try:
+            last = datetime.date.fromisoformat(r.get("last", ""))
+        except ValueError:
+            continue  # typed, unparseable date: can't tell if it's upcoming
+        if last >= today:
+            out.append(r)
+    out.sort(key=lambda r: (r.get("first", ""), r.get("created", "")))
+    return out[:5]
+
+
+def show_my_absences(chat_id, u: dict) -> None:
+    recs = upcoming_absences(u)
+    rows = []
+    if recs:
+        lines = [
+            f"{html.escape(r.get('summary', ''), quote=False)} · {MY_STATUS_LABELS[r['status']]}"
+            for r in recs
+        ]
+        text = "\n".join(lines)
+        if cancel_enabled():
+            for r in recs:
+                if r["status"] != "cancelled":
+                    rows.append([(f"I can come after all · {_short_dates(r)}", f"mine:in:{r['ref']}")])
+    else:
+        text = "You have no upcoming absences reported through this bot."
+    text += "\n\n<i>Only shows what you reported through this bot.</i>"
+    rows.append([("« Back", "mine:back")])
+    send_message(chat_id, text, kb(rows))
+
+
+def start_back_in_from(chat_id, u: dict, ref: str) -> None:
+    """'I can come after all' on a listed absence: the existing call-back-in
+    path, with that absence's dates already filled in (past days dropped)."""
+    rec = next((r for r in u.get("requests") or [] if r.get("ref") == ref), None)
+    if not rec or rec.get("kind") != "absence" or rec.get("status") == "cancelled" or not cancel_enabled():
+        show_my_absences(chat_id, u)
+        return
+    try:
+        first = datetime.date.fromisoformat(rec["first"])
+        last = datetime.date.fromisoformat(rec["last"])
+    except (KeyError, TypeError, ValueError):
+        show_my_absences(chat_id, u)
+        return
+    first = max(first, _today())
+    if last < first:
+        show_my_absences(chat_id, u)
+        return
+    reset_answers(u)
+    u["_cancel"] = True
+    u["_cancels"] = ref
+    if first == last:
+        u["answers"] = {
+            "one_or_multiple": "Just one day",
+            "single_day": _fmt_date(first),
+            "part_of_day": PART_LABELS["full"],
+            "reason": "",
+        }
+    else:
+        u["answers"] = {
+            "one_or_multiple": "Multiple days",
+            "first_day": _fmt_date(first),
+            "last_day": _fmt_date(last),
+            "part_of_day": "",
+            "reason": "",
+        }
+    u["step"] = "confirm"
+    ask_confirm(chat_id, u)
+
+
 def submit_mode_a(chat_id, u):
-    link = build_prefill_url(u)
+    link = build_prefill_url(u, new_request(chat_id, u))
     send_message(
         chat_id,
         "Almost done -- one last step! Tap the link below, glance over the "
@@ -876,7 +1403,15 @@ def submit_mode_b(chat_id, u):
 
 
 def handle_command(chat_id, u, text, from_user):
-    cmd = text.split()[0].lower()
+    parts = text.split()
+    cmd = parts[0].lower()
+    if cmd == "/start" and parts[1:] == ["sent"]:
+        # Deep link t.me/<bot>?start=sent from the form's thank-you page.
+        rec = mark_latest_sent(u)
+        if rec is not None:
+            send_message(chat_id, receipt_text(rec))
+            return True
+        # Nothing waiting for a receipt: behave like plain /start.
     if cmd in ("/start", "/absence"):
         if has_profile(u):
             if needs_last_name(u):
@@ -1150,6 +1685,17 @@ def handle_callback(chat_id, u, data, from_user, message_id=None):
         ask_confirm(chat_id, u)
         return
 
+    if kind == "mine" and SHOW_MY_ABSENCES:
+        sub, _, ref = value.partition(":")
+        if sub == "in":
+            start_back_in_from(chat_id, u, ref)
+        elif sub == "back":
+            reset_answers(u)
+            ask_entry_choice(chat_id)
+        else:
+            show_my_absences(chat_id, u)
+        return
+
     if kind == "confirm":
         if value == "yes":
             u["step"] = None
@@ -1255,8 +1801,37 @@ class Handler(BaseHTTPRequestHandler):
         if body:
             self.wfile.write(body)
 
+    def _rss(self, head: bool) -> bool:
+        """Serve RSS_PATH when FLOW_RESULT_RSS=1. Checked before any other
+        routing, so the strict webhook path match never sees it."""
+        path, _, query = self.path.partition("?")
+        if not (FLOW_RESULT_RSS and path == RSS_PATH):
+            return False
+        try:
+            code, body = handle_flow_result_rss(query, apply=not head)
+        except Exception:  # noqa: BLE001 -- the connector must always get a feed
+            logger.exception("RSS flow result failed")
+            code, body = 200, rss_body(None)
+        ctype = "application/rss+xml; charset=utf-8" if code == 200 else "text/plain"
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        if not head:
+            self.wfile.write(body)
+        return True
+
     def do_GET(self):
+        if self._rss(head=False):
+            return
         self._send(200, b"vs-absence-bot-v2 is awake\n")
+
+    def do_HEAD(self):
+        if self._rss(head=True):
+            return
+        # Any other HEAD: same as before this method existed.
+        self.send_error(501, "Unsupported method (%r)" % self.command)
 
     def _read_body(self) -> bytes:
         try:
@@ -1267,6 +1842,10 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         raw = self._read_body()
+        if FLOW_RESULT_SECRET and self.path.split("?", 1)[0] == RESULT_PATH:
+            code, body = handle_flow_result(raw, self.headers.get("X-VS-Secret"))
+            self._send(code, body, "application/json")
+            return
         if self.path != URL_PATH:
             self._send(404, b"not found\n")
             return
@@ -1291,6 +1870,8 @@ def main():
         raise RuntimeError("BOT_TOKEN environment variable is not set.")
     load_users()
     threading.Thread(target=ensure_webhook, daemon=True).start()
+    if RESULT_FEED_URL:
+        threading.Thread(target=feed_loop, daemon=True).start()
     server = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
     logger.info("VS Absence bot v2 listening on port %s (webhook path %s)", PORT, URL_PATH)
     server.serve_forever()
