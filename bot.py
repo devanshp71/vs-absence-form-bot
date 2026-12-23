@@ -226,6 +226,14 @@ _RSS_RID_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,80}$")
 MATCH_WINDOW = datetime.timedelta(hours=24)
 # "Today or tomorrow" asks which part of the shift (v2.1). Off = Full day, as before.
 TODAY_ASK_PART = os.environ.get("TODAY_ASK_PART", "").strip() == "1"
+# Swap a shift (v2.2). Off unless SWAP_ENABLED=1. A swap is an absence for
+# the shift given up, with the wanted shift written into the form's Reason
+# so the coordinator email and the log carry it. A coordinator adds the new
+# shift; nothing new is written to the schedule by the bot or the flow.
+SWAP_ENABLED = os.environ.get("SWAP_ENABLED", "").strip() == "1"
+BOT_USERNAME = os.environ.get("BOT_USERNAME", "").strip().lstrip("@")
+TRADE_WINDOW = datetime.timedelta(days=7)
+MAX_TRADES_PER_USER = 10
 # Rapid double taps on the same button are ignored within this many seconds.
 DOUBLE_TAP_SECONDS = 3.0
 
@@ -303,6 +311,8 @@ def save_users() -> None:
 # Not saved separately: rebuilt from each user's "requests" list on load, so
 # the state file keeps its existing shape ({chat_id: user}).
 _ref_index: dict = {}
+# Trade code -> chat id of the volunteer who offered it (rebuilt on load).
+_trade_index: dict = {}
 _req_lock = threading.RLock()
 
 
@@ -313,6 +323,10 @@ def rebuild_ref_index() -> None:
             for r in u.get("requests") or []:
                 if r.get("ref"):
                     _ref_index[r["ref"]] = chat_id
+        _trade_index.clear()
+        for chat_id, u in users.items():
+            for code in (u.get("trades") or {}):
+                _trade_index[code] = chat_id
 
 
 def get_user(chat_id) -> dict:
@@ -340,6 +354,8 @@ def reset_answers(u: dict) -> None:
     u.pop("_cancels", None)
     u.pop("_change", None)
     u.pop("_change_summary", None)
+    u.pop("_swap", None)
+    u.pop("_trade", None)
     u.pop("_range_start", None)
     u.pop("cal_year", None)
     u.pop("cal_month", None)
@@ -636,6 +652,7 @@ MENU_SICK = "🤒 I can't come today or tomorrow"
 MENU_PLANNED = "📅 I'll be away on a later date"
 MENU_CANCEL = "↩️ I can come (cancel absence)"
 MENU_MINE = "🗓 My absences"
+MENU_SWAP = "🔁 Swap my shift"
 LATEST_CHANGE = "✏️ Change it"
 LATEST_CANCEL = "↩️ Cancel it"
 
@@ -651,6 +668,11 @@ def latest_absence(u: dict) -> "dict | None":
 
 def ask_entry_choice(chat_id):
     u = get_user(chat_id)
+    pending = u.pop("_pending_trade", None)
+    if pending and SWAP_ENABLED:
+        # Came in through a trade link before having a profile.
+        show_trade_offer(chat_id, u, pending)
+        return
     rows = []
     latest_line = ""
     latest = latest_absence(u)
@@ -666,6 +688,8 @@ def ask_entry_choice(chat_id):
         [(MENU_SICK, "entry:sick")],
         [(MENU_PLANNED, "entry:planned")],
     ]
+    if SWAP_ENABLED:
+        rows.append([(MENU_SWAP, "entry:swap")])
     if cancel_enabled():
         rows.append([(MENU_CANCEL, "entry:cancel")])
     if SHOW_MY_ABSENCES:
@@ -852,6 +876,16 @@ def summary_text(u: dict) -> str:
     if part == PART_LABELS["after"]:
         part = f"Available from {html.escape(a.get('time_text', ''), quote=False)}"
     when = f"{dates} · {part}" if part else dates
+    if u.get("_swap", {}).get("instead"):
+        sw = u["_swap"]
+        return (
+            f"<b>{'Trading a shift' if sw.get('kind') == 'trade' else 'Swapping a shift'}</b>\n"
+            f"{who}\n"
+            f"➖ Giving up: {when}\n"
+            f"➕ Instead: {html.escape(sw['instead'], quote=False)}\n\n"
+            "You'll be marked off the shift you're giving up. A coordinator "
+            "confirms the new one."
+        )
     reason = a.get("reason") or ""
     reason_line = f"📝 {html.escape(reason, quote=False)}\n" if reason else ""
     mode_line = "\nMode: Direct submit" if u.get("mode") == "B" else ""
@@ -1069,6 +1103,8 @@ def new_request(chat_id, u: dict) -> "str | None":
         }
         if u.get("_cancel") and u.get("_cancels"):
             rec["cancels"] = u["_cancels"]
+        if not u.get("_cancel") and u.get("_swap", {}).get("instead"):
+            rec["swap"] = u["_swap"]["instead"]
         reqs = u.setdefault("requests", [])
         reqs.append(rec)
         _ref_index[ref] = chat_id
@@ -1181,7 +1217,11 @@ def _record_result(reqs: list, rec: dict, status: str, payload: dict, note: str 
         target = next((r for r in reqs if r.get("ref") == rec["cancels"]), None)
         if target is not None and target.get("kind") == "absence":
             target["status"] = "cancelled"
-    return result_text(kind, status, rec.get("summary", "")) + note
+    text = result_text(kind, status, rec.get("summary", "")) + note
+    if kind == "absence" and rec.get("swap"):
+        text += (f"\n🔁 Instead: {html.escape(rec['swap'], quote=False)}. "
+                 "A coordinator will confirm your new shift.")
+    return text
 
 
 # --------------------------------------------------------------------------
@@ -1620,6 +1660,334 @@ def submit_mode_b(chat_id, u):
         submit_mode_a(chat_id, u)
 
 
+
+# --------------------------------------------------------------------------
+# Swap a shift (v2.2, SWAP_ENABLED=1)
+# --------------------------------------------------------------------------
+#
+# Three kinds, all ending in the normal "Open form to submit" screen for an
+# absence on the shift given up:
+#   same  - other half of the same day (AM <-> PM)
+#   day   - a different day
+#   trade - with another volunteer, who has to agree here first. The offer is
+#           a link (t.me/<bot>?start=trade_<code>) the volunteer forwards.
+#           When the other volunteer agrees, both get their own form button.
+# The wanted shift goes into the form's Reason ("SWAP: ..." / "TRADE with
+# ..."), which the coordinator email and the log already show.
+
+_SWAP_PART = {"am": "AM", "pm": "PM", "full": "Whole day"}
+_bot_username_cache = {}
+
+
+def bot_username() -> str:
+    if BOT_USERNAME:
+        return BOT_USERNAME
+    if "name" not in _bot_username_cache:
+        try:
+            _bot_username_cache["name"] = ((call("getMe", {}) or {}).get("result") or {}).get("username", "") or ""
+        except Exception:  # noqa: BLE001
+            _bot_username_cache["name"] = ""
+    return _bot_username_cache["name"]
+
+
+def _shift_text(day_text: str, part: str) -> str:
+    """'Sat, Jan 9 · AM' from M/D/YYYY text and am/pm/full."""
+    return f"{_nice(day_text)} · {_SWAP_PART.get(part, part)}"
+
+
+def _full_name(u: dict) -> str:
+    return f"{u.get('first_name', '')} {u.get('last_name', '')}".strip()
+
+
+def _swap_calendar(chat_id, u, text):
+    today = _today()
+    u["cal_year"], u["cal_month"] = today.year, today.month
+    send_message(chat_id, text, build_calendar_kb(today.year, today.month))
+
+
+def _part_rows(prefix: str, whole: bool = True):
+    rows = [[("AM", f"{prefix}:am"), ("PM", f"{prefix}:pm")]]
+    if whole:
+        rows.append([("Whole day", f"{prefix}:full")])
+    return rows
+
+
+def ask_swap_give_day(chat_id, u):
+    reset_answers(u)
+    u["_swap"] = {}
+    u["step"] = "swap_give_day"
+    _swap_calendar(chat_id, u, "Which shift do you want to swap? Tap the date:")
+
+
+def swap_day_picked(chat_id, u, step, picked, message_id):
+    day = _fmt_date(picked)
+    if step == "swap_give_day":
+        u.setdefault("_swap", {})["give_day"] = day
+        u["step"] = "swap_give_part"
+        if message_id:
+            edit_message(chat_id, message_id, f"🔁 Swapping my shift on <b>{_nice(picked)}</b>")
+        send_message(chat_id, "Which shift is yours that day?", kb(_part_rows("swgive")))
+        return
+    if step == "swap_want_day":
+        sw = u.get("_swap") or {}
+        if not sw.get("give_day"):
+            _back_to_menu(chat_id, u)
+            return
+        sw["want_day"] = day
+        u["step"] = "swap_want_part"
+        if message_id:
+            edit_message(chat_id, message_id, f"➕ Instead: <b>{_nice(picked)}</b>")
+        send_message(chat_id, "Which shift that day?", kb(_part_rows("swwant")))
+        return
+    if step == "trade_b_day":
+        t = (u.get("_trade") or {})
+        if not t.get("code"):
+            _back_to_menu(chat_id, u)
+            return
+        t["day"] = day
+        u["step"] = "trade_b_part"
+        if message_id:
+            edit_message(chat_id, message_id, f"My shift to trade: <b>{_nice(picked)}</b>")
+        send_message(chat_id, "Which shift is yours that day?", kb(_part_rows(f"trade:part:{t['code']}")))
+
+
+def ask_swap_instead(chat_id, u):
+    sw = u["_swap"]
+    rows = []
+    if sw["give_part"] == "am":
+        rows.append([("PM that same day", "swto:same")])
+    elif sw["give_part"] == "pm":
+        rows.append([("AM that same day", "swto:same")])
+    rows.append([("A different day", "swto:day")])
+    rows.append([("🤝 Trade with another volunteer", "swto:trade")])
+    send_message(
+        chat_id,
+        f"Giving up <b>{_shift_text(sw['give_day'], sw['give_part'])}</b>.\nWhat would you like instead?",
+        kb(rows),
+    )
+
+
+def _swap_confirm(chat_id, u, give_day, give_part, kind, instead, reason):
+    """Fill the absence answers for the shift given up and show the normal
+    last-step screen (form button)."""
+    u["_swap"] = {"kind": kind, "instead": instead, "give_day": give_day, "give_part": give_part}
+    u.pop("_cancel", None)
+    u.pop("_change", None)
+    u["answers"] = {
+        "one_or_multiple": "Just one day",
+        "single_day": give_day,
+        "part_of_day": PART_LABELS[give_part],
+        "reason": reason,
+    }
+    u["step"] = "confirm"
+    ask_confirm(chat_id, u)
+
+
+def _find_trade(code: str):
+    """(offering chat id, offering user, trade record) or None."""
+    with _req_lock:
+        a_chat = _trade_index.get(code)
+        if a_chat is None or a_chat not in users:
+            return None
+        t = (users[a_chat].get("trades") or {}).get(code)
+        return (a_chat, users[a_chat], t) if t else None
+
+
+def _trade_open(t: dict) -> bool:
+    try:
+        created = datetime.datetime.fromisoformat(t.get("created", ""))
+    except (TypeError, ValueError):
+        return False
+    day = _parse_mdy(t.get("give_day"))
+    if day is None:
+        return False
+    if created.tzinfo is None:
+        created = created.replace(tzinfo=datetime.timezone.utc)
+    return t.get("status") == "open" and _utcnow() - created <= TRADE_WINDOW and day >= _today()
+
+
+def start_trade_offer(chat_id, u):
+    sw = u["_swap"]
+    with _req_lock:
+        while True:
+            code = secrets.token_urlsafe(8)[:10].replace("-", "x").replace("_", "y")
+            if code not in _trade_index:
+                break
+        trades = u.setdefault("trades", {})
+        trades[code] = {
+            "give_day": sw["give_day"], "give_part": sw["give_part"],
+            "created": _utcnow().isoformat(timespec="seconds"), "status": "open",
+        }
+        _trade_index[code] = chat_id
+        while len(trades) > MAX_TRADES_PER_USER:
+            old = next(iter(trades))
+            trades.pop(old)
+            _trade_index.pop(old, None)
+    shift = _shift_text(sw["give_day"], sw["give_part"])
+    name = bot_username()
+    rows = []
+    if name:
+        link = f"https://t.me/{name}?start=trade_{code}"
+        share = "https://t.me/share/url?" + urllib.parse.urlencode(
+            {"url": link, "text": f"Can you trade shifts with me? I'm giving up {shift}. Tap to pick which of your shifts I cover."},
+            quote_via=urllib.parse.quote,
+        )
+        rows.append([{"text": "📤 Send to the other volunteer", "url": share}])
+        how = "Tap the button and pick the volunteer you're trading with."
+    else:
+        how = f"Ask the other volunteer to send this to this bot:\n<code>/trade {code}</code>"
+    rows.append([{"text": "« Back to menu", "callback_data": "trade:menu"}])
+    reset_answers(u)
+    send_message(
+        chat_id,
+        f"<b>Trade offer ready</b>\nYou give up: {shift}\n\n{how} They choose which of "
+        "their shifts you cover. When they agree, you both get a button to submit. "
+        "Nothing changes until then.\n<i>The offer is good for 7 days.</i>",
+        {"inline_keyboard": rows},
+    )
+
+
+def show_trade_offer(chat_id, u, code):
+    found = _find_trade(code)
+    if not found or not _trade_open(found[2]):
+        send_message(chat_id, "That trade offer is no longer open.", kb([[("« Menu", "trade:menu")]]))
+        return
+    a_chat, a, t = found
+    if a_chat == chat_id:
+        send_message(chat_id, "That's your own trade offer. Forward it to the volunteer you're trading with.",
+                     kb([[("« Menu", "trade:menu")]]))
+        return
+    if a.get("side") != u.get("side"):
+        send_message(chat_id, f"That trade is for {SIDE_LABELS.get(a.get('side'), 'another side')} volunteers.",
+                     kb([[("« Menu", "trade:menu")]]))
+        return
+    who = html.escape(_full_name(a), quote=False)
+    send_message(
+        chat_id,
+        f"<b>{who} wants to trade shifts with you</b>\n"
+        f"You would cover: {_shift_text(t['give_day'], t['give_part'])}\n\n"
+        f"Next: pick which of your shifts {html.escape(a.get('first_name', 'they'), quote=False)} covers for you.",
+        kb([[("Pick my shift", f"trade:pick:{code}")], [("No thanks", f"trade:no:{code}")]]),
+    )
+
+
+def _trade_reason(me: dict, other: dict, their_shift: str) -> str:
+    o = _full_name(other)
+    return (f"TRADE with {o} (both agreed in Telegram): {o} covers this shift; "
+            f"{_full_name(me)} covers {their_shift} instead.")
+
+
+def handle_swap_callback(chat_id, u, kind, value):
+    sw = u.get("_swap") or {}
+    if kind == "swgive":
+        if value not in _SWAP_PART or not sw.get("give_day"):
+            _back_to_menu(chat_id, u)
+            return
+        sw["give_part"] = value
+        u["step"] = "swap_instead"
+        ask_swap_instead(chat_id, u)
+        return
+    if kind == "swto":
+        if not sw.get("give_day") or sw.get("give_part") not in _SWAP_PART:
+            _back_to_menu(chat_id, u)
+            return
+        if value == "same" and sw["give_part"] in ("am", "pm"):
+            other = "pm" if sw["give_part"] == "am" else "am"
+            instead = _shift_text(sw["give_day"], other)
+            _swap_confirm(chat_id, u, sw["give_day"], sw["give_part"], "same", instead,
+                          f"SWAP: wants {_SWAP_PART[other]} the same day instead. Please add to {_SWAP_PART[other]}.")
+        elif value == "day":
+            u["step"] = "swap_want_day"
+            _swap_calendar(chat_id, u, "Which day would you like instead? Tap the date:")
+        elif value == "trade":
+            start_trade_offer(chat_id, u)
+        else:
+            _back_to_menu(chat_id, u)
+        return
+    if kind == "swwant":
+        if value not in _SWAP_PART or not sw.get("give_day") or not sw.get("want_day"):
+            _back_to_menu(chat_id, u)
+            return
+        if sw["want_day"] == sw["give_day"] and value in (sw["give_part"], "full") or (
+                sw["want_day"] == sw["give_day"] and sw["give_part"] == "full"):
+            send_message(chat_id, "That's the shift you're giving up. Pick a different one.",
+                         kb([[("A different day", "swto:day")], [("« Menu", "trade:menu")]]))
+            return
+        instead = _shift_text(sw["want_day"], value)
+        _swap_confirm(chat_id, u, sw["give_day"], sw["give_part"], "day", instead,
+                      f"SWAP: wants {instead} instead. Please add to that shift.")
+        return
+
+    # kind == "trade"
+    sub, _, rest = value.partition(":")
+    if sub == "menu":
+        _back_to_menu(chat_id, u)
+        return
+    if sub == "part":
+        code, _, part = rest.partition(":")
+    else:
+        code, part = rest, ""
+    found = _find_trade(code)
+    if not found or not _trade_open(found[2]) or found[0] == chat_id:
+        send_message(chat_id, "That trade offer is no longer open.", kb([[("« Menu", "trade:menu")]]))
+        return
+    a_chat, a, t = found
+    if sub == "no":
+        with _req_lock:
+            t["status"] = "declined"
+        reset_answers(u)
+        send_message(chat_id, "OK, no trade. Nothing was changed.", kb([[("« Menu", "trade:menu")]]))
+        send_message(a_chat, f"{html.escape(_full_name(u), quote=False)} can't trade for "
+                             f"{_shift_text(t['give_day'], t['give_part'])}. Your shift is unchanged.")
+        return
+    if sub == "pick":
+        reset_answers(u)
+        u["_trade"] = {"code": code}
+        u["step"] = "trade_b_day"
+        _swap_calendar(chat_id, u, "Which of your shifts are you trading? Tap the date:")
+        return
+    tr = u.get("_trade") or {}
+    if sub == "part":
+        if part not in _SWAP_PART or tr.get("code") != code or not tr.get("day"):
+            _back_to_menu(chat_id, u)
+            return
+        if tr["day"] == t["give_day"] and (part == t["give_part"] or "full" in (part, t["give_part"])):
+            send_message(chat_id, "That's the same shift. Pick a different one of yours.",
+                         kb([[("Pick my shift", f"trade:pick:{code}")], [("No thanks", f"trade:no:{code}")]]))
+            return
+        tr["part"] = part
+        u["step"] = "trade_b_confirm"
+        send_message(
+            chat_id,
+            f"<b>Trade with {html.escape(_full_name(a), quote=False)}</b>\n"
+            f"You cover: {_shift_text(t['give_day'], t['give_part'])}\n"
+            f"{html.escape(a.get('first_name', 'They'), quote=False)} covers: {_shift_text(tr['day'], part)}",
+            kb([[("🤝 Agree", f"trade:yes:{code}")], [("No thanks", f"trade:no:{code}")]]),
+        )
+        return
+    if sub == "yes":
+        if tr.get("code") != code or not tr.get("day") or tr.get("part") not in _SWAP_PART:
+            _back_to_menu(chat_id, u)
+            return
+        a_shift = _shift_text(t["give_day"], t["give_part"])
+        b_shift = _shift_text(tr["day"], tr["part"])
+        with _req_lock:
+            t.update({"status": "agreed", "with": chat_id, "b_day": tr["day"], "b_part": tr["part"]})
+        b_day, b_part = tr["day"], tr["part"]
+        # The volunteer who agreed: absence for their own shift.
+        reset_answers(u)
+        _swap_confirm(chat_id, u, b_day, b_part, "trade",
+                      f"{a_shift} (trade with {_full_name(a)})", _trade_reason(u, a, a_shift))
+        # The volunteer who offered: told, and given their own form button.
+        send_message(a_chat, f"🤝 {html.escape(_full_name(u), quote=False)} agreed to trade. "
+                             "One step left for you:")
+        reset_answers(a)
+        _swap_confirm(a_chat, a, t["give_day"], t["give_part"], "trade",
+                      f"{b_shift} (trade with {_full_name(u)})", _trade_reason(a, u, b_shift))
+        return
+    _back_to_menu(chat_id, u)
+
+
 # --------------------------------------------------------------------------
 # Update handling
 # --------------------------------------------------------------------------
@@ -1635,7 +2003,19 @@ def handle_command(chat_id, u, text, from_user):
             send_message(chat_id, receipt_text(rec))
             return True
         # Nothing waiting for a receipt: behave like plain /start.
-    if cmd in ("/start", "/absence"):
+    trade_code = None
+    if cmd == "/start" and len(parts) == 2 and parts[1].startswith("trade_"):
+        trade_code = parts[1][len("trade_"):]
+    elif cmd == "/trade" and len(parts) == 2:
+        trade_code = parts[1]
+    if trade_code is not None and SWAP_ENABLED:
+        if has_profile(u) and not needs_last_name(u):
+            reset_answers(u)
+            show_trade_offer(chat_id, u, trade_code)
+            return True
+        # No profile yet: set it up first, then show the offer.
+        u["_pending_trade"] = trade_code
+    if cmd in ("/start", "/absence", "/trade"):
         if has_profile(u):
             if needs_last_name(u):
                 prompt_last_name_heal(chat_id, u)
@@ -1793,8 +2173,14 @@ def handle_callback(chat_id, u, data, from_user, message_id=None):
             send_message(chat_id, "No problem -- what's your first name?")
         return
 
+    if kind in ("swgive", "swto", "swwant", "trade") and SWAP_ENABLED:
+        handle_swap_callback(chat_id, u, kind, value)
+        return
+
     if kind == "entry":
-        if value == "sick":
+        if value == "swap" and SWAP_ENABLED:
+            ask_swap_give_day(chat_id, u)
+        elif value == "sick":
             ask_sick_day(chat_id, u)
         elif value == "cancel" and cancel_enabled():
             u["answers"] = {}
@@ -1865,6 +2251,9 @@ def handle_callback(chat_id, u, data, from_user, message_id=None):
         if sub == "pick":
             picked = datetime.date.fromisoformat(val)
             step = u.get("step")
+            if step in ("swap_give_day", "swap_want_day", "trade_b_day") and SWAP_ENABLED:
+                swap_day_picked(chat_id, u, step, picked, message_id)
+                return
             if step == "single_day":
                 u["answers"]["single_day"] = _fmt_date(picked)
                 if message_id:
