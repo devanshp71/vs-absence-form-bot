@@ -1237,6 +1237,30 @@ def result_text(kind: str, status: str, summary: str) -> str:
     )
 
 
+def result_markup(rec: dict):
+    """One-tap next steps right under a result message (v2.4), so nobody has
+    to send /start to cancel, change or undo. None when there is nothing
+    sensible to offer (past dates, cancel turned off)."""
+    if not cancel_enabled():
+        return None
+    try:
+        if datetime.date.fromisoformat(rec.get("last", "")) < _today():
+            return None
+    except ValueError:
+        return None
+    ref = rec.get("ref")
+    if not ref:
+        return None
+    if rec.get("kind") == "back_in":
+        rows = [[(LATEST_UNDO, f"latest:undo:{ref}")]]
+    elif rec.get("status") in ("applied", "pending", "review", "sent"):
+        rows = [[("↩️ I can come after all", f"latest:cancel:{ref}"), ("✏️ Change dates", f"latest:change:{ref}")]]
+    else:
+        return None
+    rows.append([("☰ Menu", "latest:menu:")])
+    return kb(rows)
+
+
 def _normalize_status(value) -> "str | None":
     key = str(value or "").replace(" ", "").replace("_", "").strip().lower()
     return _RESULT_STATUS.get(key)
@@ -1267,7 +1291,7 @@ def apply_result(payload) -> bool:
         text = _record_result(reqs, rec, status, payload)
     if text is None:
         return False
-    send_message(chat_id, text)
+    send_message(chat_id, text, result_markup(rec))
     return True
 
 
@@ -1401,7 +1425,7 @@ def apply_phone_result(payload: dict) -> bool:
             text = _record_result(u.get("requests") or [], rec, status, payload, note)
     if text is None:
         return False
-    send_message(chat_id, text)
+    send_message(chat_id, text, result_markup(rec))
     return True
 
 
