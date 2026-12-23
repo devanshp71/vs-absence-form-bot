@@ -2087,6 +2087,21 @@ def handle_approval_tap(group_chat, message_id, data, from_user) -> None:
         if not rec or verdict not in ("yes", "no") or group_chat not in (approval_chat(u), rec.get("group")):
             return
         if rec.get("status") != "pending":
+            # Already settled (or withdrawn): make the post say so, so a
+            # coordinator isn't left tapping a dead button.
+            by = html.escape(rec.get("by", "") or "", quote=False)
+            label = {"approved": f"✅ Approved by {by}", "declined": f"❌ Declined by {by}",
+                     "withdrawn": "✖️ Withdrawn by the volunteer",
+                     "expired": "⌛ Expired: that date has passed"}.get(rec.get("status"), "Closed")
+            stale_text = f"{rec.get('text', '')}\n\n<b>{label}</b>"
+        else:
+            stale_text = None
+    if stale_text is not None:
+        if message_id:
+            edit_message(group_chat, message_id, stale_text)
+        return
+    with _req_lock:
+        if rec.get("status") != "pending":
             return
         day = _parse_mdy(rec.get("give_day"))
         if day is None or day < _today():
