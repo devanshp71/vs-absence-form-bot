@@ -215,6 +215,19 @@ FEED_POLL_SECONDS = 60
 FEED_TIMEOUT_SECONDS = 10
 MAX_REQUESTS_PER_USER = 30
 RECEIPT_WINDOW = datetime.timedelta(hours=24)
+# No reference code (v2.1). The flow reports the form's own answers
+# (phone4, rid, kind, status, rows, first, last, part, time) and the bot finds
+# the request by the last 4 digits of the volunteer's phone + kind + dates.
+# When on, the reference-code question is never filled, even if FIELD_IDS
+# still names one.
+RESULT_MATCH_PHONE = os.environ.get("RESULT_MATCH_PHONE", "").strip() == "1"
+_RSS_PHONE4_RE = re.compile(r"^[0-9]{4}$")
+_RSS_RID_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,80}$")
+MATCH_WINDOW = datetime.timedelta(hours=24)
+# "Today or tomorrow" asks which part of the shift (v2.1). Off = Full day, as before.
+TODAY_ASK_PART = os.environ.get("TODAY_ASK_PART", "").strip() == "1"
+# Rapid double taps on the same button are ignored within this many seconds.
+DOUBLE_TAP_SECONDS = 3.0
 
 SIDE_LABELS = {"e": "E-Side (Bhaiyo)", "i": "I-Side (Bheno)"}
 PART_LABELS = {
@@ -325,6 +338,8 @@ def reset_answers(u: dict) -> None:
     u["answers"] = {}
     u.pop("_cancel", None)
     u.pop("_cancels", None)
+    u.pop("_change", None)
+    u.pop("_change_summary", None)
     u.pop("_range_start", None)
     u.pop("cal_year", None)
     u.pop("cal_month", None)
@@ -617,22 +632,50 @@ def cancel_enabled() -> bool:
     return bool(FIELD_IDS.get("request_type"))
 
 
+MENU_SICK = "🤒 I can't come today or tomorrow"
+MENU_PLANNED = "📅 I'll be away on a later date"
+MENU_CANCEL = "↩️ I can come (cancel absence)"
+MENU_MINE = "🗓 My absences"
+LATEST_CHANGE = "✏️ Change it"
+LATEST_CANCEL = "↩️ Cancel it"
+
+
+def latest_absence(u: dict) -> "dict | None":
+    """Newest upcoming absence reported through the bot (same data as My
+    absences), not cancelled. None when there is none."""
+    recs = [r for r in upcoming_absences(u, limit=None) if r.get("status") != "cancelled"]
+    if not recs:
+        return None
+    return max(recs, key=lambda r: r.get("created", ""))
+
+
 def ask_entry_choice(chat_id):
-    rows = [
-        [("🤒 Can't come today or tomorrow", "entry:sick")],
-        [("📅 Away on a later date", "entry:planned")],
+    u = get_user(chat_id)
+    rows = []
+    latest_line = ""
+    latest = latest_absence(u)
+    if latest is not None:
+        latest_line = (
+            f"Your latest: {html.escape(latest.get('summary', ''), quote=False)}"
+            f" · {MY_STATUS_LABELS[latest['status']]}\n"
+        )
+        if cancel_enabled():
+            rows.append([(LATEST_CHANGE, f"latest:change:{latest['ref']}"),
+                         (LATEST_CANCEL, f"latest:cancel:{latest['ref']}")])
+    rows += [
+        [(MENU_SICK, "entry:sick")],
+        [(MENU_PLANNED, "entry:planned")],
     ]
     if cancel_enabled():
-        rows.append([("↩️ I can come after all", "entry:cancel")])
+        rows.append([(MENU_CANCEL, "entry:cancel")])
     if SHOW_MY_ABSENCES:
-        rows.append([("🗓 My absences", "mine:list")])
-    u = get_user(chat_id)
+        rows.append([(MENU_MINE, "mine:list")])
     who = ""
     if u.get("first_name") and u.get("side") in SIDE_LABELS:
         name = html.escape(f"{u['first_name']} {u.get('last_name', '')}".strip(), quote=False)
         who = f"\n<i>Reporting as {name}, {SIDE_LABELS[u['side']]}. Not you? Send /profile</i>"
     note = f"\n<i>Test mode: today is treated as {_TEST_TODAY.strftime('%a %b %d, %Y')}.</i>" if _TEST_TODAY else ""
-    send_message(chat_id, "What do you need to do?" + who + note, kb(rows))
+    send_message(chat_id, latest_line + "What do you need to do?" + who + note, kb(rows))
 
 
 def ask_cancel_start(chat_id):
@@ -671,6 +714,14 @@ def ask_sick_day(chat_id, u):
     u.pop("_range_start", None)
     u["step"] = "sickday"
     send_message(chat_id, "When?", kb([[("Today", "sickday:today"), ("Tomorrow", "sickday:tomorrow")]]))
+
+
+def ask_today_part(chat_id):
+    send_message(
+        chat_id,
+        "Which part?",
+        kb([[("My whole shift", "sickpart:full")], [("Only AM", "sickpart:am"), ("Only PM", "sickpart:pm")]]),
+    )
 
 
 def ask_reason_quick(chat_id):
@@ -824,12 +875,18 @@ def ask_confirm(chat_id, u):
     # Prefilled-link mode: the button opens the form directly, so there is no
     # separate "here is your link" message to find and tap.
     ref = new_request(chat_id, u)
-    markup = {
-        "inline_keyboard": [
-            [{"text": "✅ Open form to submit", "url": build_prefill_url(u, ref)}],
-            [{"text": "Start over", "callback_data": "confirm:no"}],
-        ]
-    }
+    rows = [[{"text": "✅ Open form to submit", "url": build_prefill_url(u, ref)}]]
+    step_line = ""
+    if u.get("_change"):
+        # "Change it": step 1 cancels the old request, step 2 reports new dates.
+        old = html.escape(u.get("_change_summary", ""), quote=False)
+        step_line = (
+            f"<b>Step 1 of 2:</b> cancel {old}. After you submit, tap "
+            "<b>Report the new dates</b>.\n\n"
+        )
+        rows.append([{"text": "Report the new dates", "callback_data": "change:new"}])
+    rows.append([{"text": "Start over", "callback_data": "confirm:no"}])
+    markup = {"inline_keyboard": rows}
     hint = ""
     if RECEIPT_LINK_HINT and ref:
         # Telegram cannot show text below a button, so this is the message's
@@ -837,7 +894,8 @@ def ask_confirm(chat_id, u):
         hint = "\n<i>After Submit, tap Back to Telegram on the thank-you page to get a receipt.</i>"
     send_message(
         chat_id,
-        summary_text(u)
+        step_line
+        + summary_text(u)
         + "\n\n<b>Last step:</b> tap the button, check the form, then press "
         "<b>Submit</b> in the form. Nothing is sent until you do."
         "\n<i>If the form asks about a previous draft, tap New draft.</i>"
@@ -895,7 +953,7 @@ def build_prefill_url(u: dict, ref: "str | None" = None) -> str:
     if cancel_enabled():
         # Always say which it is, so the form's first question is never blank.
         params[FIELD_IDS["request_type"]] = _choice(REQUEST_CANCEL if u.get("_cancel") else REQUEST_ABSENCE)
-    if ref and ref_enabled():
+    if ref and ref_enabled() and not RESULT_MATCH_PHONE:
         # Hidden helper: plain text question, never shown in Telegram.
         params[FIELD_IDS["ref"]] = ref
     # quote_via=quote (not the default quote_plus) is required: this form
@@ -939,6 +997,13 @@ def ref_enabled() -> bool:
     return bool(FIELD_IDS.get("ref"))
 
 
+def tracking_enabled() -> bool:
+    """Requests are remembered (receipts, results, My absences). With
+    RESULT_MATCH_PHONE the internal code stays in the bot and never goes on
+    the form."""
+    return ref_enabled() or RESULT_MATCH_PHONE
+
+
 def _parse_mdy(text) -> "datetime.date | None":
     try:
         m, d, y = (int(x) for x in str(text).split("/"))
@@ -976,9 +1041,9 @@ def request_summary(u: dict) -> str:
 
 
 def new_request(chat_id, u: dict) -> "str | None":
-    """Make a reference code and remember the request. None when the form has
-    no reference question configured (then nothing is stored)."""
-    if not ref_enabled():
+    """Make a reference code and remember the request. None when tracking is
+    off (no reference question and no RESULT_MATCH_PHONE): nothing is stored."""
+    if not tracking_enabled():
         return None
     a = u.get("answers") or {}
     one = a.get("one_or_multiple") == "Just one day"
@@ -1076,6 +1141,8 @@ def apply_result(payload) -> bool:
     when a message was sent."""
     if not isinstance(payload, dict):
         return False
+    if RESULT_MATCH_PHONE and not payload.get("ref") and payload.get("phone4"):
+        return apply_phone_result(payload)
     ref = str(payload.get("ref") or "").strip()
     status = _normalize_status(payload.get("status"))
     if not ref or not status:
@@ -1090,21 +1157,139 @@ def apply_result(payload) -> bool:
         rec = next((r for r in reqs if r.get("ref") == ref), None)
         if rec is None:
             return False
-        seen = rec.setdefault("seen", [])
-        if status in seen:
-            return False
-        seen.append(status)
-        kind = rec.get("kind") or ("back_in" if payload.get("kind") == "back_in" else "absence")
-        if rec.get("status") in ("applied", "cancelled") and status != "Applied":
-            # Never move a finished request backwards (e.g. a late Pending).
-            return False
-        rec["status"] = _STATUS_AFTER_RESULT[status]
-        rec["rows"] = payload.get("rows")
-        if kind == "back_in" and status == "Applied" and rec.get("cancels"):
-            target = next((r for r in reqs if r.get("ref") == rec["cancels"]), None)
-            if target is not None and target.get("kind") == "absence":
-                target["status"] = "cancelled"
-        text = result_text(kind, status, rec.get("summary", ""))
+        text = _record_result(reqs, rec, status, payload)
+    if text is None:
+        return False
+    send_message(chat_id, text)
+    return True
+
+
+def _record_result(reqs: list, rec: dict, status: str, payload: dict, note: str = "") -> "str | None":
+    """Update one request with a flow result (caller holds _req_lock).
+    Returns the message to send, or None when nothing should be sent."""
+    seen = rec.setdefault("seen", [])
+    if status in seen:
+        return None
+    seen.append(status)
+    kind = rec.get("kind") or ("back_in" if payload.get("kind") == "back_in" else "absence")
+    if rec.get("status") in ("applied", "cancelled") and status != "Applied":
+        # Never move a finished request backwards (e.g. a late Pending).
+        return None
+    rec["status"] = _STATUS_AFTER_RESULT[status]
+    rec["rows"] = payload.get("rows")
+    if kind == "back_in" and status == "Applied" and rec.get("cancels"):
+        target = next((r for r in reqs if r.get("ref") == rec["cancels"]), None)
+        if target is not None and target.get("kind") == "absence":
+            target["status"] = "cancelled"
+    return result_text(kind, status, rec.get("summary", "")) + note
+
+
+# --------------------------------------------------------------------------
+# Matching a result without a reference code (RESULT_MATCH_PHONE=1)
+# --------------------------------------------------------------------------
+#
+# The flow sends the form's own answers. Candidates are requests of the same
+# kind, made within 24 h of the submission, not yet matched to a form response,
+# whose volunteer's saved phone ends in phone4. Same dates win over different
+# dates. More than one volunteer left -> nobody is messaged (logged only). The
+# Forms response id (rid) is saved on the request, so the same response never
+# produces a second message.
+
+
+def _phone4(phone) -> str:
+    digits = re.sub(r"[^0-9]", "", str(phone or ""))
+    return digits[-4:] if len(digits) >= 4 else ""
+
+
+def _parse_form_date(text) -> "datetime.date | None":
+    """Form date answer: 2026-12-20, 2026-12-20T00:00:00Z or 12/20/2026."""
+    t = str(text or "").strip()
+    if not t:
+        return None
+    try:
+        return datetime.date.fromisoformat(t[:10])
+    except ValueError:
+        return _parse_mdy(t)
+
+
+def _form_summary(kind: str, first, last, part: str, time_text: str) -> str:
+    """Same wording as request_summary, built from the form's answers."""
+    if first == last:
+        a = {"one_or_multiple": "Just one day", "single_day": _fmt_date(first),
+             "part_of_day": part, "time_text": time_text}
+    else:
+        a = {"one_or_multiple": "Multiple days", "first_day": _fmt_date(first), "last_day": _fmt_date(last)}
+    return request_summary({"answers": a, "_cancel": kind == "back_in"})
+
+
+def _rid_seen(rid: str):
+    """(chat_id, user, request) already holding this response id, else None."""
+    for chat_id, u in users.items():
+        for r in u.get("requests") or []:
+            if r.get("rid") == rid:
+                return chat_id, u, r
+    return None
+
+
+def apply_phone_result(payload: dict) -> bool:
+    phone4 = str(payload.get("phone4") or "").strip()
+    rid = str(payload.get("rid") or "").strip()
+    kind = str(payload.get("kind") or "").strip()
+    status = _normalize_status(payload.get("status"))
+    first = _parse_form_date(payload.get("first"))
+    last = _parse_form_date(payload.get("last")) or first
+    if (not _RSS_PHONE4_RE.fullmatch(phone4) or not _RSS_RID_RE.fullmatch(rid)
+            or kind not in _RSS_KINDS or not status or not first or last < first):
+        logger.info("Phone-matched result ignored: invalid input")
+        return False
+    part = str(payload.get("part") or "").strip()
+    time_text = str(payload.get("time") or "").strip()
+    when = _utcnow()
+    with _req_lock:
+        hit = _rid_seen(rid)
+        if hit is not None:
+            # Same form response again: only a new status may go through.
+            chat_id, u, rec = hit
+            text = _record_result(u.get("requests") or [], rec, status, payload)
+        else:
+            by_user = {}
+            for chat_id, u in users.items():
+                if _phone4(u.get("phone")) != phone4:
+                    continue
+                for r in u.get("requests") or []:
+                    created = _created(r)
+                    if (r.get("kind") != kind or r.get("rid") or r.get("status") not in ("opened", "sent")
+                            or created is None or abs(when - created) > MATCH_WINDOW):
+                        continue
+                    by_user.setdefault(chat_id, []).append(r)
+            same = {c: [r for r in rs if r.get("first") == first.isoformat() and r.get("last") == last.isoformat()]
+                    for c, rs in by_user.items()}
+            same = {c: rs for c, rs in same.items() if rs}
+            pool = same or by_user
+            if len(pool) != 1:
+                logger.info("Phone-matched result: %d possible volunteers, nobody messaged", len(pool))
+                return False
+            chat_id, recs = next(iter(pool.items()))
+            u = users[chat_id]
+            rec = max(recs, key=lambda r: r.get("created", ""))
+            rec["rid"] = rid
+            picked = rec.get("summary", "")
+            # A blank part/time from the flow means "not reported", not "changed".
+            form = _form_summary(kind, first, last, part or rec.get("part_of_day", ""),
+                                 time_text or rec.get("time_text", ""))
+            note = ""
+            if form != picked:
+                note = (f"\n<i>The form said {html.escape(form, quote=False)}, not "
+                        f"{html.escape(picked, quote=False)}. The form's answer is what was sent.</i>")
+                rec["picked_summary"] = picked
+            # Word everything (here and in My absences) from the form's answers.
+            rec["summary"] = form
+            rec["first"], rec["last"] = first.isoformat(), last.isoformat()
+            if part:
+                rec["part_of_day"] = part
+            text = _record_result(u.get("requests") or [], rec, status, payload, note)
+    if text is None:
+        return False
     send_message(chat_id, text)
     return True
 
@@ -1217,6 +1402,8 @@ def handle_flow_result_rss(query: str, apply: bool = True) -> "tuple[int, bytes]
     apply=False (HEAD) validates and answers but changes nothing."""
     q = urllib.parse.parse_qs(query or "", keep_blank_values=True)
     get = lambda name: (q.get(name) or [""])[0].strip()  # noqa: E731
+    if RESULT_MATCH_PHONE and not get("ref") and get("phone4"):
+        return _handle_phone_rss(q, get, apply)
     ref, status, kind = get("ref"), get("status"), get("kind")
     valid_ref = bool(_RSS_REF_RE.fullmatch(ref))
     feed_ref = ref if valid_ref else None
@@ -1249,6 +1436,30 @@ def handle_flow_result_rss(query: str, apply: bool = True) -> "tuple[int, bytes]
     return 200, rss_body(ref)
 
 
+def _handle_phone_rss(q, get, apply: bool) -> "tuple[int, bytes]":
+    """GET /flow-result-rss?phone4=&rid=&kind=&status=&rows=&first=&last=&part=&time=[&k=]
+    (RESULT_MATCH_PHONE=1). Same rules as the ref variant: always 200 + a
+    feed, except 403 on a wrong k."""
+    rid = get("rid")
+    feed_id = rid if _RSS_RID_RE.fullmatch(rid) else None
+    if FLOW_RESULT_SECRET and "k" in q:
+        given = get("k").encode("utf-8", errors="replace")
+        if not hmac.compare_digest(given, FLOW_RESULT_SECRET.encode()):
+            logger.warning("RSS flow result: wrong k, 403")
+            return 403, b"forbidden\n"
+    try:
+        rows = int(get("rows") or 0)
+    except ValueError:
+        rows = 0
+    if apply:
+        apply_results([{
+            "phone4": get("phone4"), "rid": rid, "kind": get("kind"), "status": get("status"),
+            "rows": rows, "first": get("first"), "last": get("last"),
+            "part": get("part")[:100], "time": get("time")[:100], "note": get("note")[:500],
+        }])
+    return 200, rss_body(feed_id)
+
+
 # --------------------------------------------------------------------------
 # My absences (SHOW_MY_ABSENCES=1)
 # --------------------------------------------------------------------------
@@ -1267,7 +1478,7 @@ def _short_dates(rec) -> str:
     return f"{first.strftime('%b')} {first.day}–{last.strftime('%b')} {last.day}"
 
 
-def upcoming_absences(u: dict) -> list:
+def upcoming_absences(u: dict, limit: "int | None" = 5) -> list:
     today = _today()
     out = []
     for r in u.get("requests") or []:
@@ -1280,7 +1491,7 @@ def upcoming_absences(u: dict) -> list:
         if last >= today:
             out.append(r)
     out.sort(key=lambda r: (r.get("first", ""), r.get("created", "")))
-    return out[:5]
+    return out if limit is None else out[:limit]
 
 
 def show_my_absences(chat_id, u: dict) -> None:
@@ -1295,7 +1506,7 @@ def show_my_absences(chat_id, u: dict) -> None:
         if cancel_enabled():
             for r in recs:
                 if r["status"] != "cancelled":
-                    rows.append([(f"I can come after all · {_short_dates(r)}", f"mine:in:{r['ref']}")])
+                    rows.append([(f"↩️ Cancel · {_short_dates(r)}", f"mine:in:{r['ref']}")])
     else:
         text = "You have no upcoming absences reported through this bot."
     text += "\n\n<i>Only shows what you reported through this bot.</i>"
@@ -1303,26 +1514,38 @@ def show_my_absences(chat_id, u: dict) -> None:
     send_message(chat_id, text, kb(rows))
 
 
-def start_back_in_from(chat_id, u: dict, ref: str) -> None:
+def _back_to_menu(chat_id, u: dict) -> None:
+    reset_answers(u)
+    ask_entry_choice(chat_id)
+
+
+def start_back_in_from(chat_id, u: dict, ref: str, change: bool = False, fallback=None) -> None:
     """'I can come after all' on a listed absence: the existing call-back-in
-    path, with that absence's dates already filled in (past days dropped)."""
+    path, with that absence's dates already filled in (past days dropped).
+    change=True is step 1 of "Change it" (the confirm screen then offers
+    Report the new dates). fallback: screen to show when the absence can't be
+    called back in (default: My absences)."""
+    fallback = fallback or show_my_absences
     rec = next((r for r in u.get("requests") or [] if r.get("ref") == ref), None)
     if not rec or rec.get("kind") != "absence" or rec.get("status") == "cancelled" or not cancel_enabled():
-        show_my_absences(chat_id, u)
+        fallback(chat_id, u)
         return
     try:
         first = datetime.date.fromisoformat(rec["first"])
         last = datetime.date.fromisoformat(rec["last"])
     except (KeyError, TypeError, ValueError):
-        show_my_absences(chat_id, u)
+        fallback(chat_id, u)
         return
     first = max(first, _today())
     if last < first:
-        show_my_absences(chat_id, u)
+        fallback(chat_id, u)
         return
     reset_answers(u)
     u["_cancel"] = True
     u["_cancels"] = ref
+    if change:
+        u["_change"] = True
+        u["_change_summary"] = rec.get("summary", "")
     if first == last:
         u["answers"] = {
             "one_or_multiple": "Just one day",
@@ -1586,7 +1809,19 @@ def handle_callback(chat_id, u, data, from_user, message_id=None):
         day = _today() if value == "today" else _today() + datetime.timedelta(days=1)
         u["answers"]["one_or_multiple"] = "Just one day"
         u["answers"]["single_day"] = _fmt_date(day)
+        if TODAY_ASK_PART:
+            u["step"] = "sickpart"
+            ask_today_part(chat_id)
+            return
         u["answers"]["part_of_day"] = PART_LABELS["full"]
+        u["step"] = "reason"
+        ask_reason_quick(chat_id)
+        return
+
+    if kind == "sickpart":
+        if value not in ("full", "am", "pm") or not u.get("answers", {}).get("single_day"):
+            return
+        u["answers"]["part_of_day"] = PART_LABELS[value]
         u["step"] = "reason"
         ask_reason_quick(chat_id)
         return
@@ -1685,6 +1920,20 @@ def handle_callback(chat_id, u, data, from_user, message_id=None):
         ask_confirm(chat_id, u)
         return
 
+    if kind == "latest":
+        sub, _, ref = value.partition(":")
+        if sub in ("cancel", "change"):
+            start_back_in_from(chat_id, u, ref, change=(sub == "change"), fallback=_back_to_menu)
+        else:
+            _back_to_menu(chat_id, u)
+        return
+
+    if kind == "change" and value == "new":
+        # Step 2 of "Change it": the normal "later date" absence path.
+        reset_answers(u)
+        ask_absence_start(chat_id)
+        return
+
     if kind == "mine" and SHOW_MY_ABSENCES:
         sub, _, ref = value.partition(":")
         if sub == "in":
@@ -1737,6 +1986,13 @@ def _collapse_tapped(chat_id, cq: dict) -> None:
             # Keep the summary's formatting; just take the buttons away.
             edit_markup(chat_id, message_id, {"inline_keyboard": []})
             return
+        if kind == "change":
+            # Step 2 of "Change it": keep the form button (step 1 may not be
+            # submitted yet), drop the rest.
+            keep = [row for row in (msg.get("reply_markup") or {}).get("inline_keyboard", [])
+                    if any(b.get("url") for b in row)]
+            edit_markup(chat_id, message_id, {"inline_keyboard": keep})
+            return
         label = ""
         for row in (msg.get("reply_markup") or {}).get("inline_keyboard", []):
             for b in row:
@@ -1754,6 +2010,25 @@ def _collapse_tapped(chat_id, cq: dict) -> None:
         logging.exception("collapse failed")
 
 
+_recent_taps: dict = {}
+_tap_lock = threading.Lock()
+
+
+def is_double_tap(chat_id, message_id, data) -> bool:
+    """True when this exact button on this exact message was tapped within
+    DOUBLE_TAP_SECONDS (one tap sometimes arrives twice)."""
+    now = time.monotonic()
+    key = (chat_id, message_id, data)
+    with _tap_lock:
+        for k, t in list(_recent_taps.items()):
+            if now - t > DOUBLE_TAP_SECONDS:
+                del _recent_taps[k]
+        if key in _recent_taps:
+            return True
+        _recent_taps[key] = now
+    return False
+
+
 def _dispatch_update(update: dict):
     if "callback_query" in update:
         cq = update["callback_query"]
@@ -1761,6 +2036,8 @@ def _dispatch_update(update: dict):
         message_id = cq["message"].get("message_id")
         u = get_user(chat_id)
         answer_callback(cq["id"])
+        if is_double_tap(chat_id, message_id, cq.get("data", "")):
+            return
         _collapse_tapped(chat_id, cq)
         handle_callback(chat_id, u, cq.get("data", ""), cq.get("from", {}), message_id)
         return
