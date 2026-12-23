@@ -300,6 +300,8 @@ def load_users() -> None:
             raw = json.load(f)
         with _lock:
             users = {int(k): v for k, v in raw.items()}
+            for _u in users.values():
+                tidy_name(_u)
         rebuild_ref_index()
         logger.info("Loaded %d saved user(s) from %s", len(users), STATE_FILE)
     except FileNotFoundError:
@@ -386,6 +388,63 @@ def reset_answers(u: dict) -> None:
     u.pop("cal_month", None)
 
 
+def _clean_name(text: str) -> str:
+    """Trim, collapse spaces, and fix all-lowercase / ALL-CAPS typing."""
+    text = " ".join(str(text or "").replace(",", " ").split())[:60]
+    if text and (text.islower() or text.isupper()):
+        text = text.title()
+    return text
+
+
+def split_full_name(text: str):
+    """'Himani Patel' -> ('Himani', 'Patel'); one word -> (word, '')."""
+    words = _clean_name(text).split()
+    if not words:
+        return "", ""
+    if len(words) == 1:
+        return words[0], ""
+    return " ".join(words[:-1]), words[-1]
+
+
+def last_name_from(text: str, first: str) -> str:
+    """Last name out of whatever was typed at 'your last name?'. Someone who
+    types their full name again ('Himani Patel') still ends up as 'Patel'."""
+    words = _clean_name(text).split()
+    first_words = _clean_name(first).casefold().split()
+    if len(words) > len(first_words) and [w.casefold() for w in words[:len(first_words)]] == first_words:
+        words = words[len(first_words):]
+    return " ".join(words)
+
+
+def tidy_name(u: dict) -> bool:
+    """Repair a doubled last name saved by the old two-question flow
+    ('Himani Patel' + 'Patel' -> 'Himani' + 'Patel'). True when changed."""
+    first, last = _clean_name(u.get("first_name")), _clean_name(u.get("last_name"))
+    words = first.split()
+    if last and len(words) >= 2 and words[-1].casefold() == last.casefold():
+        u["first_name"], u["last_name"] = " ".join(words[:-1]), last
+        return True
+    return False
+
+
+def ask_full_name(chat_id, u: dict) -> None:
+    u["step"] = "full_name"
+    send_message(chat_id, "Please type your <b>full name</b> (first and last) in one message.\n"
+                          "Example: <i>Himani Patel</i>")
+
+
+def ask_name_check(chat_id, u: dict, first: str, last: str) -> None:
+    """Show the name back before saving it, with a one-tap way to redo it."""
+    u["_guess_first"], u["_guess_last"] = first, last
+    u["step"] = "name_check"
+    send_message(
+        chat_id,
+        f"First name: <b>{html.escape(first, quote=False)}</b>\n"
+        f"Last name: <b>{html.escape(last, quote=False)}</b>\n\nIs that right?",
+        kb([[("✅ Yes", "name:yes")], [("✏️ No, type it again", "name:no")]]),
+    )
+
+
 def has_profile(u: dict) -> bool:
     return bool(u.get("phone") and u.get("side") and u.get("first_name"))
 
@@ -401,6 +460,7 @@ def needs_last_name(u: dict) -> bool:
 
 def prompt_last_name_heal(chat_id, u: dict) -> None:
     u["step"] = "last_name_typed"
+    u["_guess_first"] = u.get("first_name", "")
     send_message(
         chat_id,
         "One quick thing first -- we only have your first name "
@@ -2426,24 +2486,41 @@ def handle_text(chat_id, u, text, from_user):
             return
     step = u.get("step")
 
-    if step == "first_name_typed":
-        u["first_name"] = text.strip()
-        u["step"] = "last_name_typed"
-        send_message(chat_id, "And your last name?")
+    if step in ("full_name", "first_name_typed"):
+        first, last = split_full_name(text)
+        if not first:
+            ask_full_name(chat_id, u)
+        elif last:
+            ask_name_check(chat_id, u, first, last)
+        else:
+            u["_guess_first"] = first
+            u["step"] = "last_name_typed"
+            send_message(chat_id, f"Thanks, {html.escape(first, quote=False)}. And your <b>last name</b>?")
         return
-    if step == "last_name_typed":
-        u["last_name"] = text.strip()
-        reset_answers(u)
-        ask_entry_choice(chat_id)
+    if step in ("last_name_typed", "last_name_only"):
+        first = u.get("_guess_first") or u.get("first_name", "")
+        last = last_name_from(text, first)
+        if not first or not last:
+            ask_full_name(chat_id, u)
+        else:
+            ask_name_check(chat_id, u, _clean_name(first), last)
         return
-    if step == "last_name_only":
-        # First name came from Telegram (see ask_last_name_only); only the
-        # last name needed typing.
-        u["first_name"] = u.pop("_guess_first", "") or u.get("first_name", "")
-        u["last_name"] = text.strip()
-        u.pop("_guess_last", None)
-        reset_answers(u)
-        ask_entry_choice(chat_id)
+    if step == "name_check":
+        # They typed again instead of tapping: take it as the corrected name.
+        first, last = split_full_name(text)
+        if first and last:
+            ask_name_check(chat_id, u, first, last)
+        else:
+            ask_full_name(chat_id, u)
+        return
+    if step == "phone":
+        digits = "".join(ch for ch in text if ch.isdigit())
+        if 10 <= len(digits) <= 15:
+            # Typed the number instead of tapping the share button: accept it.
+            handle_contact(chat_id, u, {"phone_number": digits if len(digits) > 10 else "1" + digits})
+        else:
+            send_message(chat_id, "Please tap the <b>📱 Share my phone number</b> button below, "
+                                  "or type your 10-digit phone number.", contact_kb())
         return
     if step == "single_day":
         u["answers"]["single_day"] = text.strip()
@@ -2532,8 +2609,7 @@ def handle_callback(chat_id, u, data, from_user, message_id=None):
             u["step"] = "last_name_only"
             ask_last_name_only(chat_id, first)
         else:
-            u["step"] = "first_name_typed"
-            send_message(chat_id, "What's your first name?")
+            ask_full_name(chat_id, u)
         return
 
     if kind == "name":
@@ -2552,11 +2628,11 @@ def handle_callback(chat_id, u, data, from_user, message_id=None):
                 u["step"] = "last_name_only"
                 ask_last_name_only(chat_id, first)
             else:
-                u["step"] = "first_name_typed"
-                send_message(chat_id, "What's your first name?")
+                ask_full_name(chat_id, u)
         else:
-            u["step"] = "first_name_typed"
-            send_message(chat_id, "No problem -- what's your first name?")
+            u.pop("_guess_first", None)
+            u.pop("_guess_last", None)
+            ask_full_name(chat_id, u)
         return
 
     if kind == "swdrop" and SWAP_ENABLED:
