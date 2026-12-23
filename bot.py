@@ -180,6 +180,9 @@ FIELD_IDS = {
     # link and nothing about request tracking is active. Supplied through
     # FIELD_IDS_JSON, e.g. {"ref":"r..."}.
     "ref": "",
+    # v2.8: the optional "Email for a confirmation" question. When set, the
+    # bot fills it with the address the volunteer used last time.
+    "email": "",
 }
 
 # Must match the option text on the form exactly.
@@ -252,6 +255,25 @@ SWAP_APPROVAL_CHATS = {
 }
 MAX_APPROVALS_PER_USER = 10
 MAX_TRADES_PER_USER = 10
+# Email confirmation (v2.8). The organisation's Microsoft 365 cannot email
+# outside addresses, so the bot sends the confirmation itself over HTTPS.
+# Off until a provider is configured:
+#   Resend:    RESEND_API_KEY + EMAIL_FROM ("Name <address@your-domain>")
+#   Gmail API: GMAIL_CLIENT_ID + GMAIL_CLIENT_SECRET + GMAIL_REFRESH_TOKEN + EMAIL_FROM
+# EMAIL_ONLY_TO: optional comma list; when set, only those addresses get mail
+# (for testing). EMAIL_REPLY_TO: optional. EMAIL_DAILY_CAP: default 80.
+RESEND_API_KEY = os.environ.get("RESEND_API_KEY", "").strip()
+GMAIL_CLIENT_ID = os.environ.get("GMAIL_CLIENT_ID", "").strip()
+GMAIL_CLIENT_SECRET = os.environ.get("GMAIL_CLIENT_SECRET", "").strip()
+GMAIL_REFRESH_TOKEN = os.environ.get("GMAIL_REFRESH_TOKEN", "").strip()
+EMAIL_FROM = os.environ.get("EMAIL_FROM", "").strip()
+EMAIL_REPLY_TO = os.environ.get("EMAIL_REPLY_TO", "").strip()
+EMAIL_ONLY_TO = {a.strip().lower() for a in os.environ.get("EMAIL_ONLY_TO", "").split(",") if a.strip()}
+try:
+    EMAIL_DAILY_CAP = int(os.environ.get("EMAIL_DAILY_CAP", "80"))
+except ValueError:
+    EMAIL_DAILY_CAP = 80
+_EMAIL_RE = re.compile(r"^[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,24}$")
 # Rapid double taps on the same button are ignored within this many seconds.
 DOUBLE_TAP_SECONDS = 3.0
 
@@ -1155,6 +1177,8 @@ def build_prefill_url(u: dict, ref: "str | None" = None) -> str:
         params[FIELD_IDS["last_day"]] = a["last_day"]
     if a.get("reason"):
         params[FIELD_IDS["reason"]] = a["reason"]
+    if FIELD_IDS.get("email") and clean_email(u.get("email")):
+        params[FIELD_IDS["email"]] = u["email"]
     if cancel_enabled():
         # Always say which it is, so the form's first question is never blank.
         params[FIELD_IDS["request_type"]] = _choice(REQUEST_CANCEL if u.get("_cancel") else REQUEST_ABSENCE)
@@ -1461,6 +1485,151 @@ def _record_result(reqs: list, rec: dict, status: str, payload: dict, note: str 
     return text
 
 
+
+# --------------------------------------------------------------------------
+# Email confirmation (v2.8)
+# --------------------------------------------------------------------------
+
+try:
+    import emailtpl  # same folder; renders subject / text / html
+except Exception:  # noqa: BLE001
+    emailtpl = None
+
+_email_state = {"day": "", "count": 0, "token": "", "token_until": 0.0}
+_email_lock = threading.Lock()
+
+
+def email_provider() -> str:
+    if not EMAIL_FROM or emailtpl is None:
+        return ""
+    if RESEND_API_KEY:
+        return "resend"
+    if GMAIL_CLIENT_ID and GMAIL_CLIENT_SECRET and GMAIL_REFRESH_TOKEN:
+        return "gmail"
+    return ""
+
+
+def clean_email(value) -> str:
+    """A usable address, lower-cased domain kept as typed otherwise; '' when
+    it doesn't look like one (a typo'd address would only bounce)."""
+    text = str(value or "").strip()
+    if len(text) > 254 or ".." in text or not _EMAIL_RE.fullmatch(text):
+        return ""
+    return text
+
+
+def mask_email(addr: str) -> str:
+    name, _, domain = addr.partition("@")
+    return f"{name[:1]}…@{domain}" if domain else ""
+
+
+def email_allowed(addr: str) -> bool:
+    return bool(addr) and (not EMAIL_ONLY_TO or addr.lower() in EMAIL_ONLY_TO)
+
+
+def _http_json(url, data: bytes, headers: dict, timeout: int = 15):
+    req = urllib.request.Request(url, data=data, headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return resp.status, json.loads(resp.read().decode() or "{}")
+    except urllib.error.HTTPError as exc:
+        try:
+            return exc.code, json.loads(exc.read().decode() or "{}")
+        except Exception:  # noqa: BLE001
+            return exc.code, {}
+
+
+def _gmail_token() -> str:
+    with _email_lock:
+        if _email_state["token"] and time.time() < _email_state["token_until"]:
+            return _email_state["token"]
+    code, body = _http_json(
+        "https://oauth2.googleapis.com/token",
+        urllib.parse.urlencode({"client_id": GMAIL_CLIENT_ID, "client_secret": GMAIL_CLIENT_SECRET,
+                                "refresh_token": GMAIL_REFRESH_TOKEN, "grant_type": "refresh_token"}).encode(),
+        {"Content-Type": "application/x-www-form-urlencoded"})
+    token = body.get("access_token", "") if code == 200 else ""
+    if not token:
+        logger.error("Email: Gmail token refresh failed (HTTP %s %s)", code, body.get("error", ""))
+        return ""
+    with _email_lock:
+        _email_state["token"] = token
+        _email_state["token_until"] = time.time() + max(60, int(body.get("expires_in", 3600)) - 300)
+    return token
+
+
+def _deliver_email(to: str, subject: str, text: str, html_body: str) -> bool:
+    provider = email_provider()
+    if provider == "resend":
+        payload = {"from": EMAIL_FROM, "to": [to], "subject": subject, "text": text, "html": html_body}
+        if EMAIL_REPLY_TO:
+            payload["reply_to"] = EMAIL_REPLY_TO
+        code, body = _http_json("https://api.resend.com/emails", json.dumps(payload).encode(),
+                                {"Authorization": f"Bearer {RESEND_API_KEY}", "Content-Type": "application/json",
+                                 "User-Agent": "vs-absence-bot/2.8"})
+        if code in (200, 201) and body.get("id"):
+            return True
+        logger.error("Email: Resend said HTTP %s %s", code, str(body.get("name") or body.get("message") or "")[:120])
+        return False
+    if provider == "gmail":
+        import base64
+        from email.message import EmailMessage
+        token = _gmail_token()
+        if not token:
+            return False
+        msg = EmailMessage()
+        msg["From"], msg["To"], msg["Subject"] = EMAIL_FROM, to, subject
+        if EMAIL_REPLY_TO:
+            msg["Reply-To"] = EMAIL_REPLY_TO
+        msg["Auto-Submitted"] = "auto-generated"
+        msg.set_content(text)
+        msg.add_alternative(html_body, subtype="html")
+        raw = base64.urlsafe_b64encode(msg.as_bytes()).decode()
+        code, body = _http_json("https://gmail.googleapis.com/gmail/v1/users/me/messages/send",
+                                json.dumps({"raw": raw}).encode(),
+                                {"Authorization": f"Bearer {token}", "Content-Type": "application/json"})
+        if code == 200 and body.get("id"):
+            return True
+        logger.error("Email: Gmail said HTTP %s %s", code, str((body.get("error") or {}).get("status", ""))[:80])
+        return False
+    return False
+
+
+def queue_confirmation_email(to: str, u: dict, rec: dict, status: str) -> bool:
+    """Send the confirmation email in the background. True when one was
+    started (so the Telegram message can say a copy is on its way). Never
+    raises and never logs the address."""
+    to = clean_email(to)
+    if not email_provider() or not email_allowed(to):
+        return False
+    today = _today().isoformat()
+    with _email_lock:
+        if _email_state["day"] != today:
+            _email_state["day"], _email_state["count"] = today, 0
+        if _email_state["count"] >= EMAIL_DAILY_CAP:
+            logger.warning("Email: daily cap reached, not sending")
+            return False
+        _email_state["count"] += 1
+    try:
+        parts = emailtpl.render_confirmation(
+            first_name=u.get("first_name", ""), kind=rec.get("kind") or "absence", status=status,
+            summary=rec.get("summary", ""), swap=rec.get("swap") or None,
+            approved_by=None, env_label=ENV_LABEL)
+    except Exception:  # noqa: BLE001
+        logger.exception("Email: could not build the message")
+        return False
+
+    def run():
+        try:
+            ok = _deliver_email(to, parts["subject"], parts["text"], parts["html"])
+            logger.info("Email confirmation %s", "sent" if ok else "NOT sent")
+        except Exception as exc:  # noqa: BLE001
+            logger.error("Email: send failed: %s", type(exc).__name__)
+
+    threading.Thread(target=run, daemon=True).start()
+    return True
+
+
 # --------------------------------------------------------------------------
 # Matching a result without a reference code (RESULT_MATCH_PHONE=1)
 # --------------------------------------------------------------------------
@@ -1565,8 +1734,13 @@ def apply_phone_result(payload: dict) -> bool:
             if part:
                 rec["part_of_day"] = part
             text = _record_result(u.get("requests") or [], rec, status, payload, note)
+        form_email = clean_email(payload.get("email"))
+        if form_email:
+            u["email"] = form_email  # remembered, so the next form is pre-filled
     if text is None:
         return False
+    if form_email and queue_confirmation_email(form_email, u, rec, status):
+        text += f"\n📧 A copy is on its way to {html.escape(mask_email(form_email), quote=False)}."
     send_message(chat_id, text, result_markup(rec))
     _flush_group_outbox()
     return True
@@ -1734,6 +1908,7 @@ def _handle_phone_rss(q, get, apply: bool) -> "tuple[int, bytes]":
             "phone4": get("phone4"), "rid": rid, "kind": get("kind"), "status": get("status"),
             "rows": rows, "first": get("first"), "last": get("last"),
             "part": get("part")[:100], "time": get("time")[:100], "note": get("note")[:500],
+            "email": get("email")[:254],
         }])
     return 200, rss_body(feed_id)
 
@@ -2941,7 +3116,11 @@ class Handler(BaseHTTPRequestHandler):
     server_version = "vs-absence-bot-v2"
 
     def log_message(self, fmt, *args):
-        logger.info("%s - %s", self.address_string(), fmt % args)
+        line = fmt % args
+        if "?" in line:
+            # Query strings carry the form's answers (phone digits, email): keep them out of the log.
+            line = re.sub(r"\?\S*", "?[…]", line)
+        logger.info("%s - %s", self.address_string(), line)
 
     def _send(self, code, body=b"", ctype="text/plain"):
         self.send_response(code)
