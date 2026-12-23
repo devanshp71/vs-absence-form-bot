@@ -355,6 +355,7 @@ def reset_answers(u: dict) -> None:
     u.pop("_change", None)
     u.pop("_change_summary", None)
     u.pop("_swap", None)
+    u.pop("_undo", None)
     u.pop("_trade", None)
     u.pop("_range_start", None)
     u.pop("cal_year", None)
@@ -655,6 +656,63 @@ MENU_MINE = "🗓 My absences"
 MENU_SWAP = "🔁 Swap my shift"
 LATEST_CHANGE = "✏️ Change it"
 LATEST_CANCEL = "↩️ Cancel it"
+LATEST_UNDO = "🤒 Undo, I can't come"
+BACK_IN_LABELS = {
+    "sent": "Sent",
+    "applied": "You're back on the schedule",
+    "pending": "Waiting for that month's schedule",
+    "review": "A coordinator is checking",
+}
+
+
+def latest_back_in(u: dict) -> "dict | None":
+    """Newest upcoming call-back-in that was actually submitted (v2.3)."""
+    today = _today()
+    recs = []
+    for r in u.get("requests") or []:
+        if r.get("kind") != "back_in" or r.get("status") not in BACK_IN_LABELS:
+            continue
+        try:
+            if datetime.date.fromisoformat(r.get("last", "")) < today:
+                continue
+        except ValueError:
+            continue
+        recs.append(r)
+    return recs[-1] if recs else None
+
+
+def start_undo_cancel(chat_id, u: dict, ref: str) -> None:
+    """Undo a cancel: report the same absence again, dates already filled in.
+    ref is a call-back-in, or an absence that shows as Cancelled."""
+    rec = next((r for r in u.get("requests") or [] if r.get("ref") == ref), None)
+    if not rec:
+        _back_to_menu(chat_id, u)
+        return
+    absence = rec if rec.get("kind") == "absence" else next(
+        (r for r in u.get("requests") or [] if r.get("ref") == rec.get("cancels")), None)
+    try:
+        first = datetime.date.fromisoformat(rec["first"])
+        last = datetime.date.fromisoformat(rec["last"])
+    except (KeyError, TypeError, ValueError):
+        _back_to_menu(chat_id, u)
+        return
+    first = max(first, _today())
+    if last < first:
+        _back_to_menu(chat_id, u)
+        return
+    reset_answers(u)
+    if first == last:
+        part = (absence or {}).get("part_of_day") or PART_LABELS["full"]
+        if part not in (PART_LABELS["full"], PART_LABELS["am"], PART_LABELS["pm"]):
+            part = PART_LABELS["full"]
+        u["answers"] = {"one_or_multiple": "Just one day", "single_day": _fmt_date(first),
+                        "part_of_day": part, "reason": ""}
+    else:
+        u["answers"] = {"one_or_multiple": "Multiple days", "first_day": _fmt_date(first),
+                        "last_day": _fmt_date(last), "part_of_day": "", "reason": ""}
+    u["_undo"] = True
+    u["step"] = "confirm"
+    ask_confirm(chat_id, u)
 
 
 def latest_absence(u: dict) -> "dict | None":
@@ -676,6 +734,17 @@ def ask_entry_choice(chat_id):
     rows = []
     latest_line = ""
     latest = latest_absence(u)
+    back = latest_back_in(u)
+    _reqs = u.get("requests") or []
+    # Newest = later in the list (timestamps only go down to the second).
+    if back is not None and (latest is None or _reqs.index(back) > _reqs.index(latest)):
+        # The newest thing they did was a cancel: show that, with a way back.
+        latest = None
+        latest_line = (
+            f"Your latest: coming in on {html.escape(back.get('summary', ''), quote=False)}"
+            f" · {BACK_IN_LABELS[back['status']]}\n"
+        )
+        rows.append([(LATEST_UNDO, f"latest:undo:{back['ref']}")])
     if latest is not None:
         latest_line = (
             f"Your latest: {html.escape(latest.get('summary', ''), quote=False)}"
@@ -911,6 +980,8 @@ def ask_confirm(chat_id, u):
     ref = new_request(chat_id, u)
     rows = [[{"text": "✅ Open form to submit", "url": build_prefill_url(u, ref)}]]
     step_line = ""
+    if u.get("_undo"):
+        step_line = "<b>Undoing your cancel:</b> this marks you off again.\n\n"
     if u.get("_change"):
         # "Change it": step 1 cancels the old request, step 2 reports new dates.
         old = html.escape(u.get("_change_summary", ""), quote=False)
@@ -1547,6 +1618,8 @@ def show_my_absences(chat_id, u: dict) -> None:
             for r in recs:
                 if r["status"] != "cancelled":
                     rows.append([(f"↩️ Cancel · {_short_dates(r)}", f"mine:in:{r['ref']}")])
+                else:
+                    rows.append([(f"🤒 Can't come after all · {_short_dates(r)}", f"mine:undo:{r['ref']}")])
     else:
         text = "You have no upcoming absences reported through this bot."
     text += "\n\n<i>Only shows what you reported through this bot.</i>"
@@ -2311,7 +2384,9 @@ def handle_callback(chat_id, u, data, from_user, message_id=None):
 
     if kind == "latest":
         sub, _, ref = value.partition(":")
-        if sub in ("cancel", "change"):
+        if sub == "undo":
+            start_undo_cancel(chat_id, u, ref)
+        elif sub in ("cancel", "change"):
             start_back_in_from(chat_id, u, ref, change=(sub == "change"), fallback=_back_to_menu)
         else:
             _back_to_menu(chat_id, u)
@@ -2327,6 +2402,8 @@ def handle_callback(chat_id, u, data, from_user, message_id=None):
         sub, _, ref = value.partition(":")
         if sub == "in":
             start_back_in_from(chat_id, u, ref)
+        elif sub == "undo":
+            start_undo_cancel(chat_id, u, ref)
         elif sub == "back":
             reset_answers(u)
             ask_entry_choice(chat_id)
