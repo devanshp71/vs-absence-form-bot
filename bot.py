@@ -423,7 +423,14 @@ def call(method: str, payload: dict, timeout: int = 15) -> dict:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             return json.loads(resp.read().decode())
     except urllib.error.HTTPError as exc:
-        logger.error("%s failed: HTTP %s %s", method, exc.code, exc.read()[:400])
+        body = exc.read()
+        logger.error("%s failed: HTTP %s %s", method, exc.code, body[:400])
+        try:
+            parsed = json.loads(body.decode())
+            if isinstance(parsed, dict) and parsed.get("ok") is False:
+                return parsed
+        except Exception:  # noqa: BLE001
+            pass
     except Exception as exc:  # noqa: BLE001
         logger.error("%s failed: %s", method, exc)
     return {}
@@ -757,6 +764,12 @@ def ask_entry_choice(chat_id):
         return
     rows = []
     latest_line = ""
+    waiting_line = ""
+    if SWAP_ENABLED:
+        for aid, rec in pending_swaps(u):
+            waiting_line += (f"⏳ Waiting for a coordinator: swap {_shift_text(rec['give_day'], rec['give_part'])}"
+                             f" → {html.escape(rec.get('instead', ''), quote=False)}\n")
+            rows.append([(f"✖️ Withdraw swap · {_nice(rec['give_day'])}", f"swdrop:{aid}")])
     latest = latest_absence(u)
     back = latest_back_in(u)
     _reqs = u.get("requests") or []
@@ -792,7 +805,7 @@ def ask_entry_choice(chat_id):
         name = html.escape(f"{u['first_name']} {u.get('last_name', '')}".strip(), quote=False)
         who = f"\n<i>Reporting as {name}, {SIDE_LABELS[u['side']]}. Not you? Send /profile</i>"
     note = f"\n<i>Test mode: today is treated as {_TEST_TODAY.strftime('%a %b %d, %Y')}.</i>" if _TEST_TODAY else ""
-    send_message(chat_id, latest_line + "What do you need to do?" + who + note, kb(rows))
+    send_message(chat_id, waiting_line + latest_line + "What do you need to do?" + who + note, kb(rows))
 
 
 def ask_cancel_start(chat_id):
@@ -976,8 +989,11 @@ def summary_text(u: dict) -> str:
             f"{who}\n"
             f"➖ Giving up: {when}\n"
             f"➕ Instead: {html.escape(sw['instead'], quote=False)}\n\n"
-            "You'll be marked off the shift you're giving up. A coordinator "
-            "confirms the new one."
+            + (f"Approved by {html.escape(sw['by'], quote=False)}. Submitting marks you off the shift "
+               "you're giving up, and a coordinator adds you to the new one."
+               if sw.get("by") else
+               "You'll be marked off the shift you're giving up. A coordinator "
+               "confirms the new one.")
         )
     reason = a.get("reason") or ""
     reason_line = f"📝 {html.escape(reason, quote=False)}\n" if reason else ""
@@ -1200,6 +1216,9 @@ def new_request(chat_id, u: dict) -> "str | None":
             rec["cancels"] = u["_cancels"]
         if not u.get("_cancel") and u.get("_swap", {}).get("instead"):
             rec["swap"] = u["_swap"]["instead"]
+            if u["_swap"].get("group"):
+                rec["swap_group"] = u["_swap"]["group"]
+                rec["swap_who"] = f"{_full_name(u)} · {SIDE_LABELS.get(u.get('side'), '')}"
         reqs = u.setdefault("requests", [])
         reqs.append(rec)
         _ref_index[ref] = chat_id
@@ -1316,7 +1335,45 @@ def apply_result(payload) -> bool:
     if text is None:
         return False
     send_message(chat_id, text, result_markup(rec))
+    _flush_group_outbox()
     return True
+
+
+_group_outbox: list = []
+
+
+def _queue_group_note(reqs: list, rec: dict, kind: str, status: str) -> None:
+    """Tell the coordinators' group what actually happened to an approved
+    swap (caller holds _req_lock; sent later by _flush_group_outbox)."""
+    esc = lambda v: html.escape(str(v or ""), quote=False)  # noqa: E731
+    if kind == "absence" and rec.get("swap_group") and not rec.get("group_told"):
+        rec["group_told"] = True
+        who, shift, want = esc(rec.get("swap_who")), esc(rec.get("summary")), esc(rec.get("swap"))
+        if status == "Applied":
+            text = f"📝 <b>{who}</b> submitted the form: marked off {shift}.\n➕ Please add them to: {want}"
+        elif status == "Pending":
+            text = (f"📝 <b>{who}</b> submitted the form for {shift}. That month's schedule isn't loaded yet, "
+                    f"so they'll be marked off when it is.\n➕ Please add them to: {want}")
+        else:
+            text = (f"📝 <b>{who}</b> submitted the form for {shift}, but it needs a manual check "
+                    f"(no matching schedule row found).\n➕ They want: {want}")
+        _group_outbox.append((rec["swap_group"], text))
+    elif kind == "back_in" and rec.get("cancels") and not rec.get("group_told"):
+        target = next((r for r in reqs if r.get("ref") == rec["cancels"]), None)
+        if target is not None and target.get("swap_group"):
+            rec["group_told"] = True
+            sure = "is back on" if status == "Applied" else "asked to come back on"
+            _group_outbox.append((target["swap_group"],
+                f"↩️ <b>{esc(target.get('swap_who'))}</b> cancelled their swap and {sure} {esc(target.get('summary'))}.\n"
+                f"If you already added them to {esc(target.get('swap'))}, please remove them."))
+
+
+def _flush_group_outbox() -> None:
+    with _req_lock:
+        items = list(_group_outbox)
+        _group_outbox.clear()
+    for group, text in items:
+        send_message(group, text)
 
 
 def _record_result(reqs: list, rec: dict, status: str, payload: dict, note: str = "") -> "str | None":
@@ -1336,6 +1393,7 @@ def _record_result(reqs: list, rec: dict, status: str, payload: dict, note: str 
         target = next((r for r in reqs if r.get("ref") == rec["cancels"]), None)
         if target is not None and target.get("kind") == "absence":
             target["status"] = "cancelled"
+    _queue_group_note(reqs, rec, kind, status)
     text = result_text(kind, status, rec.get("summary", "")) + note
     if kind == "absence" and rec.get("swap"):
         text += (f"\n🔁 Instead: {html.escape(rec['swap'], quote=False)}. "
@@ -1450,6 +1508,7 @@ def apply_phone_result(payload: dict) -> bool:
     if text is None:
         return False
     send_message(chat_id, text, result_markup(rec))
+    _flush_group_outbox()
     return True
 
 
@@ -1896,14 +1955,53 @@ def _person_line(u: dict) -> str:
     return f"{html.escape(_full_name(u), quote=False)} · {SIDE_LABELS.get(u.get('side'), '')}"
 
 
+def pending_swaps(u: dict) -> list:
+    """(id, record) of this volunteer's swap requests still waiting, upcoming only."""
+    today = _today()
+    out = []
+    for aid, rec in (u.get("approvals") or {}).items():
+        day = _parse_mdy(rec.get("give_day"))
+        if rec.get("status") == "pending" and day is not None and day >= today:
+            out.append((aid, rec))
+    return out
+
+
+def _post_to_group(group, text, markup):
+    """sendMessage to the coordinators' group. Follows Telegram's 'group was
+    upgraded' answer once (the id changes when a group becomes a supergroup).
+    Returns (group id used, message id) or (None, None)."""
+    for _ in range(2):
+        result = call("sendMessage", {"chat_id": group, "text": _tag(text), "parse_mode": "HTML",
+                                      "reply_markup": markup}) or {}
+        if result.get("ok"):
+            return group, (result.get("result") or {}).get("message_id")
+        new_id = (result.get("parameters") or {}).get("migrate_to_chat_id")
+        if not new_id:
+            break
+        logger.warning("Approval group was upgraded; set SWAP_APPROVAL_CHAT to the new id (send /chatid there)")
+        for side, gid in list(SWAP_APPROVAL_CHATS.items()):
+            if gid == group:
+                SWAP_APPROVAL_CHATS[side] = new_id
+        group = new_id
+    return None, None
+
+
 def request_swap_approval(chat_id, u, give_day, give_part, kind, instead, reason, partner=None) -> bool:
     """Post the swap to the coordinators' group. partner (trade only) is
     (chat id, user, day, part, instead, reason) for the other volunteer.
-    Returns False when there is no group or the post failed (caller then goes
-    straight to the form, as before v2.5)."""
+    False only when no group is set (caller then goes straight to the form).
+    With a group set this never falls through to the form: if the post
+    fails, the volunteer is told nothing was sent."""
     group = approval_chat(u)
     if group is None:
         return False
+    for aid, rec in pending_swaps(u):
+        if rec.get("give_day") == give_day and rec.get("give_part") == give_part:
+            reset_answers(u)
+            send_message(chat_id, f"You already have a swap request waiting for {_shift_text(give_day, give_part)}. "
+                                  "A coordinator hasn't answered yet.",
+                         kb([[("✖️ Withdraw it", f"swdrop:{aid}")], [("☰ Menu", "latest:menu:")]]))
+            return True
     with _req_lock:
         while True:
             aid = secrets.token_urlsafe(8)[:10].replace("-", "x").replace("_", "y")
@@ -1923,13 +2021,17 @@ def request_swap_approval(chat_id, u, give_day, give_part, kind, instead, reason
                 f"Gives up: {_shift_text(give_day, give_part)}\n"
                 f"Wants: {html.escape(instead, quote=False)}")
     rec["text"] = text
-    result = call("sendMessage", {
-        "chat_id": group, "text": _tag(text), "parse_mode": "HTML",
-        "reply_markup": kb([[("✅ Approve", f"appr:yes:{aid}"), ("❌ Decline", f"appr:no:{aid}")]]),
-    }) or {}
-    if not result.get("ok"):
-        logger.error("Swap approval post failed; going straight to the form")
-        return False
+    used, msg_id = _post_to_group(group, text, kb([[("✅ Approve", f"appr:yes:{aid}"), ("❌ Decline", f"appr:no:{aid}")]]))
+    people = [(chat_id, u)] + ([(partner[0], partner[1])] if partner else [])
+    if used is None:
+        logger.error("Swap approval post failed; nothing sent")
+        for c, usr in people:
+            reset_answers(usr)
+            send_message(c, "⚠️ I couldn't reach the coordinators just now, so <b>nothing was sent</b> and your "
+                            "shift is unchanged. Please try again in a few minutes.",
+                         kb([[("☰ Menu", "latest:menu:")]]))
+        return True
+    rec["group"], rec["msg"] = used, msg_id
     with _req_lock:
         appr = u.setdefault("approvals", {})
         appr[aid] = rec
@@ -1944,13 +2046,34 @@ def request_swap_approval(chat_id, u, give_day, give_part, kind, instead, reason
     send_message(chat_id, f"<b>{'Trade' if partner else 'Swap'} request</b>\n"
                           f"➖ Giving up: {_shift_text(give_day, give_part)}\n"
                           f"➕ Instead: {html.escape(instead, quote=False)}\n\n{waiting}",
-                 kb([[("☰ Menu", "latest:menu:")]]))
+                 kb([[("✖️ Withdraw request", f"swdrop:{aid}")], [("☰ Menu", "latest:menu:")]]))
     if partner:
         reset_answers(p_user)
         send_message(p_chat, f"<b>Trade request</b>\n➖ Giving up: {_shift_text(p_day, p_part)}\n"
                              f"➕ Instead: {html.escape(p_instead, quote=False)}\n\n{waiting}",
                      kb([[("☰ Menu", "latest:menu:")]]))
     return True
+
+
+def withdraw_swap(chat_id, u, aid) -> None:
+    with _req_lock:
+        rec = (u.get("approvals") or {}).get(aid)
+        if not rec or rec.get("status") != "pending":
+            rec = None
+        else:
+            rec["status"] = "withdrawn"
+    if rec is None:
+        send_message(chat_id, "That request was already answered or withdrawn.", kb([[("☰ Menu", "latest:menu:")]]))
+        return
+    if rec.get("group") and rec.get("msg"):
+        edit_message(rec["group"], rec["msg"], f"{rec.get('text', '')}\n\n<b>✖️ Withdrawn by the volunteer</b>")
+    reset_answers(u)
+    send_message(chat_id, f"Withdrawn. Your shift on {_shift_text(rec['give_day'], rec['give_part'])} is unchanged.",
+                 kb([[("☰ Menu", "latest:menu:")]]))
+    partner = rec.get("partner")
+    if partner and partner.get("chat") in users:
+        send_message(partner["chat"], f"{html.escape(_full_name(u), quote=False)} withdrew the trade. "
+                                      "Your shift is unchanged.", kb([[("☰ Menu", "latest:menu:")]]))
 
 
 def handle_approval_tap(group_chat, message_id, data, from_user) -> None:
@@ -1961,13 +2084,23 @@ def handle_approval_tap(group_chat, message_id, data, from_user) -> None:
         v_chat = _appr_index.get(aid)
         u = users.get(v_chat) if v_chat is not None else None
         rec = (u.get("approvals") or {}).get(aid) if u else None
-        if not rec or verdict not in ("yes", "no") or approval_chat(u) != group_chat:
+        if not rec or verdict not in ("yes", "no") or group_chat not in (approval_chat(u), rec.get("group")):
             return
         if rec.get("status") != "pending":
             return
-        who = f"{from_user.get('first_name', '')} {from_user.get('last_name', '')}".strip() or "a coordinator"
-        rec["status"] = "approved" if verdict == "yes" else "declined"
-        rec["by"] = who
+        day = _parse_mdy(rec.get("give_day"))
+        if day is None or day < _today():
+            rec["status"] = "expired"
+            expired_text = rec.get("text", "")
+        else:
+            expired_text = None
+            who = f"{from_user.get('first_name', '')} {from_user.get('last_name', '')}".strip() or "a coordinator"
+            rec["status"] = "approved" if verdict == "yes" else "declined"
+            rec["by"] = who
+    if expired_text is not None:
+        if message_id:
+            edit_message(group_chat, message_id, f"{expired_text}\n\n<b>⌛ Expired: that date has passed</b>")
+        return
     safe_who = html.escape(who, quote=False)
     mark = f"✅ Approved by {safe_who}" if verdict == "yes" else f"❌ Declined by {safe_who}"
     if message_id:
@@ -1985,10 +2118,11 @@ def handle_approval_tap(group_chat, message_id, data, from_user) -> None:
         send_message(c, f"✅ Approved by {safe_who}. One step left:")
         reset_answers(usr)
         _swap_confirm(c, usr, day, part, rec["kind"], instead, f"{reason} Approved by {who} in Telegram.",
-                      approved=True)
+                      approved=True, by=who, group=group_chat)
 
 
-def _swap_confirm(chat_id, u, give_day, give_part, kind, instead, reason, approved=False, partner=None):
+def _swap_confirm(chat_id, u, give_day, give_part, kind, instead, reason, approved=False, partner=None,
+                  by=None, group=None):
     """Fill the absence answers for the shift given up and show the normal
     last-step screen (form button). With a coordinators' group set, the
     request goes there first and this runs again (approved=True) on approval."""
@@ -2000,6 +2134,10 @@ def _swap_confirm(chat_id, u, give_day, give_part, kind, instead, reason, approv
         reset_answers(p_user)
         _swap_confirm(p_chat, p_user, p_day, p_part, kind, p_instead, p_reason, approved=True)
     u["_swap"] = {"kind": kind, "instead": instead, "give_day": give_day, "give_part": give_part}
+    if by:
+        u["_swap"]["by"] = by
+    if group:
+        u["_swap"]["group"] = group
     u.pop("_cancel", None)
     u.pop("_change", None)
     u["answers"] = {
@@ -2321,6 +2459,12 @@ def handle_text(chat_id, u, text, from_user):
         ask_confirm(chat_id, u)
         return
 
+    if str(step or "").startswith(("swap_", "trade_")) and SWAP_ENABLED:
+        # Mid-swap and they typed instead of tapping: don't throw the swap away.
+        send_message(chat_id, "Please tap one of the buttons above to continue your swap, "
+                              "or tap Menu to start again.", kb([[("☰ Menu", "latest:menu:")]]))
+        return
+
     # No step in progress -- treat any message as "let's start." First check
     # whether it's already enough on its own ("sick today") to skip straight
     # to the confirm screen; see try_quick_absence().
@@ -2400,6 +2544,9 @@ def handle_callback(chat_id, u, data, from_user, message_id=None):
             send_message(chat_id, "No problem -- what's your first name?")
         return
 
+    if kind == "swdrop" and SWAP_ENABLED:
+        withdraw_swap(chat_id, u, value)
+        return
     if kind in ("swgive", "swto", "swwant", "trade") and SWAP_ENABLED:
         handle_swap_callback(chat_id, u, kind, value)
         return
