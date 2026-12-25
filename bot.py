@@ -2074,7 +2074,22 @@ def ask_sick_day(chat_id, u):
     u["answers"] = {}
     u.pop("_range_start", None)
     u["step"] = "sickday"
+    u["_sday"] = _today().isoformat()  # what "Today" on this screen means (it may be tapped after midnight)
     send_message(chat_id, *_sick_day_screen())
+
+
+def _sick_day_meant(chat_id, u, day):
+    """`day` was worked out from today's date; the screen may be from before
+    midnight: the day it named. None (and the question again) when that is over."""
+    try:
+        day -= _today() - datetime.date.fromisoformat(u.get("_sday") or "")
+    except ValueError:
+        pass  # a screen of an earlier build
+    if day >= _today():
+        return day
+    send_message(chat_id, T_dyn(NOTE_PASSED))
+    ask_sick_day(chat_id, u)
+    return None
 
 
 PART_BUTTONS = {"full": N("Whole day"), "am": N("☀️ Morning (AM)"), "pm": N("🌙 Afternoon (PM)")}
@@ -2739,8 +2754,22 @@ def receipt_text(rec) -> str:
     return T("Thank you. I'll message you here when the form for {when} reaches me (usually a minute).", when=when)
 
 
-def result_text(kind: str, status: str, summary: str) -> str:
+def _rows_changed(rec: dict) -> bool:
+    """The flow DID write on the schedule, although the result needs a look
+    (e.g. NAME-ONLY MATCH: right name, other phone number; or only some of
+    the days). Saying 'not changed' would send a coordinator to do it twice."""
+    rows = rec.get("rows")
+    return isinstance(rows, int) and not isinstance(rows, bool) and rows > 0
+
+
+def result_text(kind: str, status: str, summary: str, changed: bool = False) -> str:
     s = html.escape(summary, quote=False)
+    if status == "NeedsReview" and changed:
+        if kind == "back_in":
+            return T("👀 The form arrived: you can come {when}. The schedule was changed, but a coordinator still has to check it. "
+                     "You don't need to do anything more.", when=s)
+        return T("👀 The schedule was changed for {when}, but a coordinator still has to check it. "
+                 "You don't need to do anything more.", when=s)
     if kind == "back_in":
         if status == "Applied":
             return T("✅ You're back on the schedule for {when}. See you then!", when=s)
@@ -2870,6 +2899,8 @@ def _queue_group_note(reqs: list, rec: dict, kind: str, status: str) -> None:
     post: a TO DO with a Done button. When one half of a two-person swap is
     cancelled, the other volunteer is told."""
     esc = lambda v: html.escape(str(v or ""), quote=False)  # noqa: E731
+    if status == "NeedsReview" and _rows_changed(rec) and kind == "absence":
+        status = "Check"  # written on the schedule, but needs a look (_marked_line)
     if kind == "absence" and rec.get("swap_group") and not rec.get("group_told"):
         rec["group_told"] = True
         who, shift, want = esc(rec.get("swap_who")), esc(_req_shift(rec)), esc(rec.get("swap"))
@@ -3130,7 +3161,7 @@ def _result_words(rec: dict, kind: str, status: str, picked=None, email: str = "
     """The whole result message in the current language. picked: what the
     volunteer first chose in the chat when the form says something else
     ([first, last, part, time]); email: the masked address a copy goes to."""
-    text = result_text(kind, status, _summary_words(rec, kind))
+    text = result_text(kind, status, _summary_words(rec, kind), _rows_changed(rec))
     if picked:
         try:
             was = _form_summary(kind, datetime.date.fromisoformat(picked[0]), datetime.date.fromisoformat(picked[1]),
@@ -3725,8 +3756,15 @@ def apply_phone_result(payload: dict) -> bool:
             same = {c: [r for r in rs if r.get("first") == first.isoformat() and r.get("last") == last.isoformat()]
                     for c, rs in by_user.items()}
             same = {c: rs for c, rs in same.items() if rs}
+            flipped = {} if same else {c: [r for r in rs if _day_month_flipped(r, first, last)] for c, rs in by_user.items()
+                                       if not _already_answered(users[c], kind, first, last, part)}
+            flipped = {c: rs for c, rs in flipped.items() if rs}
             if same:
                 pool = same
+            elif flipped:
+                pool = flipped  # the form read 1/12 as December 1: the volunteer is told which date it holds
+                _owner_alert("date-flip", "A form came back with day and month swapped (for example January 12 became December 1). The "
+                             "wrong day may be on the schedule: check the newest rows of the absence log, and the date format of the form link.")
             elif (len(owners) == 1 and len(by_user.get(owners[0], [])) == 1
                   and abs(when - _created(by_user[owners[0]][0])) <= EDITED_FORM_WINDOW
                   and _near_dates(by_user[owners[0]][0], first, last)
@@ -4619,7 +4657,9 @@ def _absence_typed(chat_id, u: dict, text: str, step) -> bool:
         if td and (typed_yes(text) or typed_no(text)):
             _typed_answer(chat_id, u, "yes" if typed_yes(text) else "no")
         elif word:
-            _sickday_chosen(chat_id, u, _today() + datetime.timedelta(days=1 if word == "tomorrow" else 0))
+            day = _sick_day_meant(chat_id, u, _today() + datetime.timedelta(days=1 if word == "tomorrow" else 0))
+            if day is not None:
+                _sickday_chosen(chat_id, u, day)
         elif got is None or got["kind"] == "unclear" or re.search(r"\bnot\b", _CANT_COME_RE.sub(" ", t)):
             if got is None and re.search(r"\b(another|other|later|calendar)\b", t):
                 u["answers"] = {}
@@ -4632,12 +4672,15 @@ def _absence_typed(chat_id, u: dict, text: str, step) -> bool:
             send_message(chat_id, T_dyn(NOTE_PASSED) + " " + T_dyn(WHEN_TAP), _menu_kb())
         elif got["kind"] == "one" and got.get("plain") and not _FUZZY_DAY_RE.search(t):
             # "tomorrow morning", "today pm": day and half in one go.
-            u["answers"] = {"one_or_multiple": "Just one day", "single_day": _fmt_date(got["first"])}
+            day = _sick_day_meant(chat_id, u, got["first"])
+            if day is None:
+                return True
+            u["answers"] = {"one_or_multiple": "Just one day", "single_day": _fmt_date(day)}
             part = got.get("part") if TODAY_ASK_PART else "full"
             if part:
                 _part_chosen(chat_id, u, "sickpart", part)
             else:
-                _sickday_chosen(chat_id, u, got["first"])
+                _sickday_chosen(chat_id, u, day)
         else:
             _ask_typed(chat_id, u, step, got, "sick")
     elif step in ("sickpart", "part_of_day"):
@@ -4809,7 +4852,9 @@ def _absence_button(chat_id, u: dict, kind: str, value: str, message_id) -> bool
         word, _, half = value.partition(".")
         if word not in ("today", "tomorrow") or half not in ("", "full", "am", "pm") or step not in ("sickday", "sickpart"):
             return stale()
-        day = _today() + datetime.timedelta(days=1 if word == "tomorrow" else 0)
+        day = _sick_day_meant(chat_id, u, _today() + datetime.timedelta(days=1 if word == "tomorrow" else 0))
+        if day is None:
+            return True
         u.pop("_td", None)
         if half:
             # "Today · Morning": day and part of the day in one tap.
@@ -5341,6 +5386,8 @@ def _status_line(u: dict, r: dict) -> str:
         return T("🟡 {when}: you said you can come. A coordinator is checking", when=when)
     if status == "applied":
         return T("✅ {when}: you're marked off", when=when)
+    if status == "review" and _rows_changed(r):
+        return T("🟡 {when}: marked on the schedule. A coordinator still has to check it", when=when)
     if status == "review":
         return T("🟡 {when}: NOT marked off yet. A coordinator has to do it by hand", when=when)
     if status == "pending":
@@ -5634,6 +5681,18 @@ def _apply_edited_cancel(reqs: list, rec: dict) -> None:
         _set_absence_days(r, keep[0], keep[1])
 
 
+def _day_month_flipped(rec: dict, first, last) -> bool:
+    """The form's dates are the picked ones with day and month swapped (a phone
+    that reads 1/12 as December 1). In a range one of the two may be unchanged."""
+    def swapped(day):
+        try:
+            return day.replace(month=day.day, day=day.month)
+        except ValueError:
+            return day
+    a, b = _rec_dates(rec)
+    return a is not None and (first, last) != (a, b) and first in (a, swapped(a)) and last in (b, swapped(b))
+
+
 def _near_dates(rec: dict, first, last) -> bool:
     """The form's dates overlap the picked dates or lie within 3 days of them."""
     a, b = _rec_dates(rec)
@@ -5841,8 +5900,8 @@ _DATE_TOKEN_RE = re.compile(
     rf"|(?P<r2>\b(?P<r2m>{_MONTH_FULL_RE})\b\.?\s+(?P<r2a>\d{{1,2}}){_ORD}{_JOIN}(?P<r2b>\d{{1,2}}){_ORD}\b"
     rf"(?!\s*(?:of\s+)?{_MONTH_FULL_RE}\b)(?!\s*[/.\-]\s*\d))"
     r"|(?P<num>(?<![\d/.\-])(?P<n1>\d{1,2})\s*[/\-.]\s*(?P<n2>\d{1,2})(?:\s*[/\-.]\s*(?P<ny>\d{4}|\d{2}))?(?![\d/])(?!\s*[ap]m\b))"
-    rf"|(?P<dm>\b(?P<dmd>\d{{1,2}}){_ORD}\s+(?:of\s+)?(?P<dmm>{_MONTH_FULL_RE})\b\.?(?:,?\s+(?P<dmy>\d{{4}})\b)?)"
-    rf"|(?P<md>\b(?P<mdm>{_MONTH_FULL_RE})\b\.?\s+(?P<mdd>\d{{1,2}}){_ORD}\b(?:,?\s+(?P<mdy>\d{{4}})\b)?)"
+    rf"|(?P<dm>\b(?P<dmd>\d{{1,2}}){_ORD}\s+(?:of\s+)?(?P<dmm>{_MONTH_FULL_RE})\b\.?(?:\s*,?\s+(?P<dmy>\d{{4}})\b)?)"
+    rf"|(?P<md>\b(?P<mdm>{_MONTH_FULL_RE})\b\.?\s+(?P<mdd>\d{{1,2}}){_ORD}\b(?:\s*,?\s+(?P<mdy>\d{{4}})\b)?)"
     r"|(?P<dat>\bday after (?:tomorrow|tmrw)\b)"
     r"|(?P<tod>\b(?:today|tonight)\b)"
     r"|(?P<tom>\b(?:tomorrow|tmrw|tomorow|tommorow|tommorrow)\b)"
@@ -5932,6 +5991,8 @@ def read_dates(text, base=None) -> "dict | None":
     today / tomorrow and "part" (am / pm / full) when one day names its half.
     Without a year a date is the next such day on or after base (today)."""
     t = _norm(text).replace(",", " , ")
+    t = re.sub(r"(\d/\d{1,2}(?:/\d{2,4})?)\s*[-–]\s*(?=\d{1,2}/\d)", r"\1 to ", t)  # 12/31-1/2
+    t = re.sub(r"(?<![\d/.\-])(\d{1,2})/(\d{1,2})\s*[-–]\s*(\d{1,2})(?![\d/.\-])", r"\1/\2 to \1/\3", t)  # 1/5-9
     today = _today()
     base = base or today
     found = list(_DATE_TOKEN_RE.finditer(t))
@@ -8688,6 +8749,8 @@ def _marked_line(status: str, shift: str) -> str:
         return f"🔴 {shift} was marked off automatically."
     if status == "Pending":
         return f"🟡 {shift} will be marked off automatically when that month's schedule is loaded."
+    if status == "Check":
+        return f"⚠️ {shift} was marked off automatically, but please check it: right person, every day."
     return f"⚠️ {shift} was NOT marked off. Please mark it by hand."
 
 
@@ -9522,7 +9585,8 @@ def _group_moved(old, new, force: bool = False) -> bool:
     if first:
         logger.warning("The coordinators' group was upgraded by Telegram: it has a new id; %d open item(s) are posted again", again)
         _alert_owner("group-migrated", "Telegram upgraded the coordinators' group to a supergroup, so its id changed. The bot "
-                                       f"follows it by itself, but please set SWAP_APPROVAL_CHAT to {new} in the hosting settings.")
+                                       "follows it by itself. When you have time: send /chatid in that group and put the number it "
+                                       "answers in SWAP_APPROVAL_CHAT in the hosting settings.")
         register_group_commands([new])
     _flush_group_outbox()
     return True
@@ -10017,6 +10081,17 @@ def _gitems_open() -> list:
 
 
 def _gitems_prune(now) -> None:
+    """Finished items are forgotten. An open one about a volunteer's form ends
+    by the rule for swaps (prune_state): a month old AND its day a week over."""
+    over = (_today() - datetime.timedelta(days=PRUNE_BUTTON_DAYS)).isoformat()
+    old = [str(it.get("key")) for it in _gitems_open() if (_when(it.get("at")) or now) < now - datetime.timedelta(days=PRUNE_SETTLED_DAYS)]
+    old = [k for k in old if k.partition(":")[0] in ("form-missing", "pending")]
+    if old:
+        with _req_lock:
+            ahead = {r.get("ref") for u in list(users.values()) for r in u.get("requests") or [] if (r.get("last") or "9") >= over}
+        for key in old:
+            if key.partition(":")[2] not in ahead:
+                close_group_todo(key, "nobody tapped Done, and the day is long past")
     with _req_lock:
         items = _cs("items")
         for ident, it in list(items.items()):
@@ -10306,6 +10381,7 @@ def _resend_step(chat_id, u: dict, step) -> bool:
     elif step in _CAL_STEPS and u.get("_far"):
         send_message(chat_id, *_far_screen(datetime.date.fromisoformat(u["_far"])))
     elif step == "sickday":
+        u["_sday"] = today.isoformat()
         send_message(chat_id, *_sick_day_screen())
     elif step == "sickpart":
         ask_today_part(chat_id)

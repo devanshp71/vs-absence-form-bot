@@ -419,6 +419,10 @@ GU = {
         "{time} થી",
     "Thank you. I'll message you here when the form for {when} reaches me (usually a minute).":
         "આભાર. ફોર્મ મારા સુધી પહોંચે એટલે હું અહીં મેસેજ કરીશ (મોટે ભાગે એકાદ મિનિટમાં): {when}",
+    "👀 The form arrived: you can come {when}. The schedule was changed, but a coordinator still has to check it. You don't need to do anything more.":
+        "👀 ફોર્મ મળી ગયું કે તમે આવશો: {when}. શેડ્યૂલમાં ફેરફાર થઈ ગયો છે, પણ કો-ઓર્ડિનેટરે એ જોઈ લેવાનું બાકી છે. તમારે હવે કશું કરવાનું નથી.",
+    "👀 The schedule was changed for {when}, but a coordinator still has to check it. You don't need to do anything more.":
+        "👀 શેડ્યૂલમાં ફેરફાર થઈ ગયો છે: {when}. પણ કો-ઓર્ડિનેટરે એ જોઈ લેવાનું બાકી છે. તમારે હવે કશું કરવાનું નથી.",
     "✅ You're back on the schedule for {when}. See you then!":
         "✅ તમે ફરી શેડ્યૂલમાં છો: {when}. ત્યારે મળીશું!",
     "📌 Saved: you can come {when}. That month's schedule isn't made yet, so nothing is changed yet. It will be applied when the schedule is ready.":
@@ -569,6 +573,8 @@ GU = {
         "🟡 {when}: તમે આવશો એમ જણાવ્યું છે ({day} થી). કો-ઓર્ડિનેટર જોઈ રહ્યા છે",
     "✅ {when}: you're marked off":
         "✅ {when}: રજા નોંધાઈ ગઈ",
+    "🟡 {when}: marked on the schedule. A coordinator still has to check it":
+        "🟡 {when}: શેડ્યૂલમાં નોંધાઈ ગયું છે. કો-ઓર્ડિનેટરે જોઈ લેવાનું બાકી છે",
     "🟡 {when}: NOT marked off yet. A coordinator has to do it by hand":
         "🟡 {when}: રજા હજી નોંધાઈ નથી. કો-ઓર્ડિનેટરે જાતે નોંધવાની છે",
     "🟡 {when}: saved, NOT marked off yet (that month's schedule isn't made)":
