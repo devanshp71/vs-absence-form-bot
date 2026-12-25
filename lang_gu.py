@@ -905,8 +905,8 @@ GU = {
         "⚠️ <b>હજી કામ પૂરું થયું નથી: એક પગલું બાકી છે</b>",
     "👉 Tap the button below, then press the <b>Submit</b> button at the very bottom of the form.":
         "👉 નીચેનું બટન દબાવો, પછી ફોર્મમાં સૌથી નીચે આવેલું <b>Submit</b> બટન દબાવો.",
-    "You are done only when the form page says “Your response was submitted”.":
-        "ફોર્મના પાના પર “Your response was submitted” લખેલું દેખાય ત્યારે જ કામ પૂરું થયું ગણાય.",
+    "You are done only when the form page says “Jai Swaminarayan”.":
+        "ફોર્મના પાના પર “Jai Swaminarayan” લખેલું દેખાય ત્યારે જ કામ પૂરું થયું ગણાય.",
     "I'll message you here when the form reaches me (usually a minute).":
         "ફોર્મ મારા સુધી પહોંચે એટલે હું અહીં મેસેજ કરીશ (મોટે ભાગે એકાદ મિનિટમાં).",
     "I haven't heard from the form yet.":
