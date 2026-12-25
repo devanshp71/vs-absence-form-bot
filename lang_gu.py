@@ -639,8 +639,12 @@ GU = {
         "⚠️ <b>કામ હજી પૂરું થયું નથી:</b> એક પગલું બાકી છે.",
     "🤝 {name} said <b>Yes</b>.":
         "🤝 {name} તરફથી <b>હા</b> આવી ગઈ.",
+    "⬅️ Back":
+        "⬅️ પાછા",
     "{shift} (swap with {name})":
         "{shift} ({name} સાથે અદલાબદલી)",
+    "Same day, {part} instead":
+        "એ જ દિવસ, {part}",
     "Is your shift on {day} in the <b>morning (AM)</b> or the <b>afternoon (PM)</b>?":
         "{day}: તમારી શિફ્ટ <b>સવારે (AM)</b> છે કે <b>બપોરે (PM)</b>?",
     "On {day}, do you want the <b>morning (AM)</b> or the <b>afternoon (PM)</b>?":
@@ -651,16 +655,12 @@ GU = {
         "એ તો એ જ દિવસ છે, જે દિવસે તમારાથી નહીં અવાય. બીજો દિવસ પસંદ કરો.",
     "Day I want instead: <b>{day}</b>":
         "એને બદલે જોઈતો દિવસ: <b>{day}</b>",
-    "Same day, {part} instead":
-        "એ જ દિવસ, {part}",
     "<b>Step 3 of 3.</b>\n🔴 You give up: <b>{give}</b>\n🟢 You take: <b>{take}</b>\n\nIs another volunteer swapping shifts with you?":
         "<b>પગલું 3 (કુલ 3).</b>\n🔴 તમે છોડો છો: <b>{give}</b>\n🟢 તમે લો છો: <b>{take}</b>\n\nબીજા કોઈ સ્વયંસેવક તમારી સાથે શિફ્ટની અદલાબદલી કરે છે?",
     "👥 Yes, swapping with someone":
         "👥 હા, બીજા સ્વયંસેવક સાથે",
     "🙋 No, it's just me":
         "🙋 ના, ફક્ત હું જ",
-    "✏️ Change my choices":
-        "✏️ પસંદગી બદલો",
     "Please tap ✅ Yes or ❌ No above.":
         "ઉપર ‘✅ હા’ અથવા ‘❌ ના’ દબાવો.",
     "Please tap one of the buttons above.":
@@ -671,6 +671,10 @@ GU = {
         "આ શિફ્ટ માટે તમારી એક અદલાબદલી પહેલેથી ચાલુ છે: {shift}.",
     "❌ Cancel this swap":
         "❌ આ અદલાબદલી રદ કરો",
+    "✏️ Change this swap":
+        "✏️ આ અદલાબદલી બદલો",
+    "🙋 No one, it's just me":
+        "🙋 કોઈ નહીં, ફક્ત હું જ",
     "This swap is already approved. One step left:":
         "આ અદલાબદલી મંજૂર થઈ ગઈ છે. એક પગલું બાકી છે:",
     "This swap is already ready. One step left:":
@@ -763,6 +767,14 @@ GU = {
         "તમે હા પાડી ચૂક્યા છો. અદલાબદલી મંજૂર થઈ ગઈ છે.",
     "A coordinator did not approve this swap. Your shift stays the same.":
         "કો-ઓર્ડિનેટરે આ અદલાબદલી મંજૂર કરી નથી. તમારી શિફ્ટ એ જ રહેશે.",
+    "You asked <b>{name}</b>. No answer yet. What do you want to do?":
+        "તમે <b>{name}</b> ને પૂછ્યું છે. હજી જવાબ આવ્યો નથી. તમારે શું કરવું છે?",
+    "Nobody has answered yet. What do you want to do?":
+        "હજી કોઈનો જવાબ આવ્યો નથી. તમારે શું કરવું છે?",
+    "👥 Swap with someone else":
+        "👥 બીજા કોઈની સાથે",
+    "⏳ Keep waiting":
+        "⏳ જવાબની રાહ જોઈશ",
     "📤 Send the question to them":
         "📤 એમને સવાલ મોકલો",
     "Tap the button below, choose the volunteer you're swapping with, <b>then press Send ➤</b>. Nothing is sent until you press Send. They only have to answer <b>Yes</b> or <b>No</b>.":
@@ -845,6 +857,8 @@ GU = {
         "⚠️ કો-ઓર્ડિનેટર સુધી મેસેજ પહોંચ્યો નહીં. <b>કશું મોકલાયું નથી.</b> થોડી મિનિટ પછી ફરીથી હા દબાવો.",
     "⚠️ {name} said Yes to your swap, but I couldn't reach the coordinators. <b>Nothing was sent.</b> They will tap Yes again in a few minutes.":
         "⚠️ તમારી અદલાબદલી માટે {name} તરફથી હા આવી, પણ કો-ઓર્ડિનેટર સુધી મેસેજ પહોંચ્યો નહીં. <b>કશું મોકલાયું નથી.</b> તેઓ થોડી મિનિટ પછી ફરીથી હા દબાવશે.",
+    "OK, your swap is kept. Nothing was changed.":
+        "ભલે, તમારી અદલાબદલી ચાલુ રહેશે. કશો ફેરફાર થયો નથી.",
     "OK, no swap. Nothing was changed.":
         "ભલે, અદલાબદલી નહીં થાય. કશો ફેરફાર થયો નથી.",
     "❌ {name} can't swap for {shift}. Your shift is unchanged.":
@@ -865,8 +879,6 @@ GU = {
         "↩️ માફ કરજો, કો-ઓર્ડિનેટરથી ભૂલથી બટન દબાઈ ગયું હતું. તમારી અદલાબદલી માટે ફરી એમનો જવાબ બાકી છે.",
     "Please do not send the form yet.":
         "હમણાં ફોર્મ મોકલશો નહીં.",
-    "OK, your swap is kept. Nothing was changed.":
-        "ભલે, તમારી અદલાબદલી ચાલુ રહેશે. કશો ફેરફાર થયો નથી.",
     "<b>Cancel this swap?</b>":
         "<b>આ અદલાબદલી રદ કરવી છે?</b>",
     "❌ Yes, cancel it":
