@@ -110,6 +110,11 @@ logging.basicConfig(
 )
 logger = logging.getLogger("vs-absence-bot-v2")
 
+# Second language (Gujarati). T("English text", name=...) answers in the
+# language of the volunteer being written to; see i18n.py.
+import i18n
+from i18n import N, Nb, T, T_dyn, Tb, Tb_dyn, current_lang, english, lang_for, to_latin, use_lang
+
 # --------------------------------------------------------------------------
 # Config
 # --------------------------------------------------------------------------
@@ -275,6 +280,17 @@ try:
 except ValueError:
     EMAIL_DAILY_CAP = 80
 _EMAIL_RE = re.compile(r"^[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,24}$")
+# Gujarati (v3). Off unless GUJARATI_ENABLED=1: no language button, the
+# /language commands and the typed words "Gujarati" / "English" do nothing
+# special, and every volunteer is written to in English, exactly as before.
+# Turn it on once lang_gu.py is translated.
+GUJARATI_ENABLED = os.environ.get("GUJARATI_ENABLED", "").strip() == "1"
+if GUJARATI_ENABLED and not i18n.usable():
+    # lang_gu.py is missing, damaged or empty: there is nothing to switch to.
+    logger.warning("GUJARATI_ENABLED=1, but there is no usable Gujarati text (%s). The bot runs in ENGLISH ONLY: "
+                   "no language button, exactly as with GUJARATI_ENABLED unset.",
+                   i18n.load_problem or "lang_gu.py holds no translated text")
+    GUJARATI_ENABLED = False
 # Rapid double taps on the same button are ignored within this many seconds.
 DOUBLE_TAP_SECONDS = 3.0
 
@@ -306,6 +322,7 @@ SECRET_TOKEN = _derived("secret-v2") if BOT_TOKEN else ""
 # }
 users: dict = {}
 _lock = threading.Lock()
+i18n.bind(lambda chat_id: users.get(chat_id), lambda: GUJARATI_ENABLED)
 
 # Mount a Railway Volume at this path and the JSON file below survives a
 # container restart/sleep-wake cycle. Without a Volume attached, DATA_DIR
@@ -418,6 +435,8 @@ def _heal_user(u: dict) -> None:
         u["mode"] = "A"
     if "side" in u and u["side"] not in SIDE_LABELS:
         del u["side"]  # sign-up asks again
+    if "lang" in u and u["lang"] not in i18n.LANGS:
+        del u["lang"]  # English
     if _is_chat_id(u.get("phone")):
         u["phone"] = str(u["phone"])
     if "answers" in u and not isinstance(u["answers"], dict):
@@ -772,26 +791,47 @@ def _plain_words(text) -> list:
 
 
 def typed_yes(text) -> bool:
-    """'yes', 'ok', 'y', 'yes that's me', 'correct', 'ha', 'haan' ..."""
+    """'yes', 'ok', 'y', 'yes that's me', 'correct', 'ha', 'haan' ...; and the
+    Gujarati Yes words of lang_gu.py, those only as the whole message."""
+    said = i18n.yes_no(text)
+    if said:
+        return said == "yes"
     words = _plain_words(text)
     return bool(words) and (" ".join(words) in _YES_WHOLE or words[0] in _YES_FIRST)
 
 
 def typed_no(text) -> bool:
+    said = i18n.yes_no(text)
+    if said:
+        return said == "no"
     words = _plain_words(text)
     return bool(words) and (" ".join(words) in _NO_WHOLE or words[0] in _NO_FIRST)
 
 
+def _other_script(text) -> bool:
+    """Gujarati switched on: the name holds letters that are not English
+    (Latin) letters. The schedule is matched on the name in English letters,
+    and the name questions say so; a name in Gujarati script would be saved
+    and sent to the form, and never found on the schedule."""
+    if not GUJARATI_ENABLED:
+        return False
+    import unicodedata
+    return any(ch.isalpha() and "LATIN" not in unicodedata.name(ch, "") for ch in str(text or ""))
+
+
 def _name_trouble(text) -> str:
-    """'' when the typed text could be a name; 'long' or 'bad' when not."""
+    """'' when the typed text could be a name; 'long', 'script' (not in
+    English letters; only when Gujarati is switched on) or 'bad' when not."""
     raw = str(text or "").strip()
-    if not raw or raw.startswith("/") or any(ch.isdigit() for ch in raw):
+    if not raw or raw.startswith("/") or any(ch.isdigit() for ch in i18n.gu_digits(raw)):
         return "bad"
     cleaned = _clean_name(raw)
     if not cleaned:
         return "bad"
     if len(cleaned) > NAME_MAX:
         return "long"
+    if _other_script(cleaned) and not i18n.yes_no(raw):
+        return "script"
     if typed_yes(raw) or typed_no(raw):
         return "bad"
     return ""
@@ -843,7 +883,10 @@ def tidy_name(u: dict) -> bool:
     return False
 
 
-NAME_TOO_LONG = "That looks too long. Please type just your first and last name."
+NAME_TOO_LONG = N("That looks too long. Please type just your first and last name.")
+# (final review) a name typed in Gujarati script: asked again, with the reason
+NAME_LATIN = N("Sorry, I can only take your name in English letters (A to Z).")
+_NAME_NOTES = {"long": NAME_TOO_LONG, "script": NAME_LATIN}
 SIGNUP_STEPS = ("phone", "phone_check", "side", "name_confirm", "last_name_only", "name_check",
                 "full_name", "first_name_typed", "last_name_typed")
 _NAME_STEPS = ("name_confirm", "last_name_only", "name_check", "full_name", "first_name_typed", "last_name_typed")
@@ -861,7 +904,7 @@ def _signup_kb(u: dict, rows: list):
     """Inline buttons for a sign-up question; a profile change adds Cancel."""
     rows = list(rows)
     if "_np" in u:
-        rows.append([("❌ Cancel", "profile:cancel")])
+        rows.append([(T("❌ Cancel"), "profile:cancel")])
     return kb(rows) if rows else None
 
 
@@ -871,8 +914,8 @@ def _with_note(note: str, text: str) -> str:
 
 def ask_full_name(chat_id, u: dict, note: str = "") -> None:
     u["step"] = "full_name"
-    send_message(chat_id, _with_note(note, "Please type your <b>full name</b> (first and last) in one message.\n"
-                                           "Example: <i>Himani Patel</i>"), _signup_kb(u, []))
+    send_message(chat_id, _with_note(note, T("Please type your <b>full name</b> (first and last) in one message.\n"
+                                             "Example: <i>Himani Patel</i>") + _name_hint()), _signup_kb(u, []))
 
 
 def ask_last_name_typed(chat_id, u: dict, first: str, note: str = "") -> None:
@@ -880,8 +923,8 @@ def ask_last_name_typed(chat_id, u: dict, first: str, note: str = "") -> None:
     u["_guess_first"] = first
     if u.get("step") != "last_name_only":
         u["step"] = "last_name_typed"
-    send_message(chat_id, _with_note(note, "Please type just your <b>last name</b>.\nExample: <i>Patel</i>"),
-                 _signup_kb(u, [[("Let me type my full name", "name:no")]]))
+    send_message(chat_id, _with_note(note, T("Please type just your <b>last name</b>.\nExample: <i>Patel</i>") + _name_hint()),
+                 _signup_kb(u, [[(T("Let me type my full name"), "name:no")]]))
 
 
 def ask_name_check(chat_id, u: dict, first: str, last: str, note: str = "") -> None:
@@ -890,9 +933,9 @@ def ask_name_check(chat_id, u: dict, first: str, last: str, note: str = "") -> N
     u["step"] = "name_check"
     send_message(
         chat_id,
-        _with_note(note, f"First name: <b>{html.escape(first, quote=False)}</b>\n"
-                         f"Last name: <b>{html.escape(last, quote=False)}</b>\n\nIs that right?"),
-        _signup_kb(u, [[("✅ Yes", "name:yes")], [("✏️ No, type it again", "name:no")]]),
+        _with_note(note, T("First name: <b>{first}</b>\nLast name: <b>{last}</b>\n\nIs that right?",
+                           first=html.escape(first, quote=False), last=html.escape(last, quote=False))),
+        _signup_kb(u, [[(T("✅ Yes"), "name:yes")], [(T("✏️ No, type it again"), "name:no")]]),
     )
 
 
@@ -914,8 +957,8 @@ def prompt_last_name_heal(chat_id, u: dict) -> None:
     u["_guess_first"] = u.get("first_name", "")
     send_message(
         chat_id,
-        "One quick thing first -- we only have your first name "
-        f"(<b>{u.get('first_name', '')}</b>) on file. What's your <b>last name</b>?",
+        T("One quick thing first -- we only have your first name "
+          "(<b>{first}</b>) on file. What's your <b>last name</b>?", first=u.get('first_name', '')) + _name_hint(),
     )
 
 
@@ -1019,10 +1062,47 @@ def _tag(text):
 _next_lead: dict = {}  # chat id -> one line put on top of the next message to that chat
 
 
+def _lang_row(chat_id, markup):
+    """Gujarati switched on: every message with buttons in a volunteer's chat
+    offers the language switch. The 🌐 button sits right of the 🏠 Menu
+    button; a message without a Menu row gets [🏠 Menu] [🌐 …] as its last row
+    (during sign-up, where there is no menu yet: the 🌐 button alone). The
+    menu, My details and /language carry their own. The button names the
+    OTHER language of whoever reads this chat. Never in a group."""
+    if not GUJARATI_ENABLED or not (_is_chat_id(chat_id) and chat_id > 0) or not isinstance(markup, dict):
+        return markup
+    rows = markup.get("inline_keyboard")
+    if not rows or any(str(b.get("callback_data") or "").startswith("lang:") for row in rows for b in row if isinstance(b, dict)):
+        return markup
+    mine = lang_for(chat_id)
+    other = "gu" if mine == "en" else "en"
+    button = {"text": "🌐 " + i18n.LANG_NAMES[other], "callback_data": f"lang:{other}"}
+    out = [list(row) for row in rows]
+    for row in reversed(out):
+        b = row[0] if len(row) == 1 and isinstance(row[0], dict) else {}
+        if b.get("callback_data") in _MENU_TAPS and "🏠" in str(b.get("text") or ""):
+            row.append(button)
+            return dict(markup, inline_keyboard=out)
+    u = users.get(chat_id) or {}
+    if has_profile(u) and not needs_last_name(u) and "_np" not in u and u.get("step") not in SIGNUP_STEPS:
+        with use_lang(mine):
+            out.append([{"text": T("🏠 Menu"), "callback_data": "latest:menu:"}, button])
+    else:
+        out.append([button])
+    return dict(markup, inline_keyboard=out)
+
+
+def _name_hint() -> str:
+    """Second line of every name question once Gujarati is switched on (the
+    schedule is matched on the name in English letters)."""
+    return "\n" + T("Please type it in English letters, as on the schedule.") if GUJARATI_ENABLED else ""
+
+
 def send_message(chat_id, text, reply_markup=None):
     lead = _next_lead.pop(chat_id, "")
     if lead:
         text = lead + text
+    reply_markup = _lang_row(chat_id, reply_markup)
     payload = {"chat_id": chat_id, "text": _tag(text), "parse_mode": "HTML"}
     if reply_markup:
         payload["reply_markup"] = reply_markup
@@ -1037,6 +1117,9 @@ def answer_callback(callback_id, text=None):
 
 
 def edit_markup(chat_id, message_id, reply_markup):
+    if any(str(b.get("callback_data") or "").startswith("cal:") for row in (reply_markup or {}).get("inline_keyboard") or []
+           for b in row if isinstance(b, dict)):
+        reply_markup = _lang_row(chat_id, reply_markup)  # a calendar turned to another month keeps its last row
     call(
         "editMessageReplyMarkup",
         {"chat_id": chat_id, "message_id": message_id, "reply_markup": reply_markup},
@@ -1044,6 +1127,7 @@ def edit_markup(chat_id, message_id, reply_markup):
 
 
 def edit_message(chat_id, message_id, text, reply_markup=None):
+    reply_markup = _lang_row(chat_id, reply_markup)
     payload = {
         "chat_id": chat_id,
         "message_id": message_id,
@@ -1065,7 +1149,7 @@ def kb(rows):
 
 def contact_kb():
     return {
-        "keyboard": [[{"text": "📱 Share my phone number", "request_contact": True}]],
+        "keyboard": [[{"text": T("📱 Share my phone number"), "request_contact": True}]],
         "resize_keyboard": True,
         "one_time_keyboard": True,
     }
@@ -1086,17 +1170,18 @@ def _fmt_date(d: "datetime.date") -> str:
     return f"{d.month}/{d.day}/{d.year}"
 
 
-def _nice(d) -> str:
+def _nice(d, button: bool = False) -> str:
     """Date as people say it: 'Wed, Nov 25'. Accepts a date or the M/D/YYYY
-    text stored in answers. The year is added only when it is not this year."""
+    text stored in answers. The year is added only when it is not this year.
+    Worded in the current language (i18n.fmt_day). button=True: as it stands
+    on a button (same in English; a language may drop the weekday there)."""
     if isinstance(d, str):
         try:
             m, day, y = (int(x) for x in d.split("/"))
             d = datetime.date(y, m, day)
         except ValueError:
             return d
-    text = f"{d.strftime('%a')}, {d.strftime('%b')} {d.day}"
-    return text if d.year == _today().year else f"{text}, {d.year}"
+    return i18n.fmt_day(d, year=d.year != _today().year, button=button)
 
 
 def _as_date(d):
@@ -1106,7 +1191,7 @@ def _as_date(d):
 def _nice_y(d) -> str:
     """Like _nice, but always with the year ('Tue, Dec 1, 2027')."""
     d = _as_date(d)
-    return f"{d.strftime('%a')}, {d.strftime('%b')} {d.day}, {d.year}" if d else ""
+    return i18n.fmt_day(d, year=True) if d else ""
 
 
 def _nice_range(first, last) -> str:
@@ -1114,8 +1199,8 @@ def _nice_range(first, last) -> str:
     years, BOTH show the year ('Wed, Dec 30, 2026 to Sun, Jan 3, 2027')."""
     a, b = _as_date(first), _as_date(last)
     if a and b and a.year != b.year:
-        return f"{_nice_y(a)} to {_nice_y(b)}"
-    return f"{_nice(first)} to {_nice(last)}"
+        return T("{from_day} to {to_day}", from_day=_nice_y(a), to_day=_nice_y(b))
+    return T("{from_day} to {to_day}", from_day=_nice(first), to_day=_nice(last))
 
 
 def _shift_month(year: int, month: int, delta: int):
@@ -1141,11 +1226,11 @@ def build_calendar_kb(year: int, month: int, min_date: "datetime.date | None" = 
     rows = [
         [
             ("‹", f"cal:nav:{prev_y}-{prev_m:02d}") if can_go_prev else (" ", "cal:noop"),
-            (f"{_MONTH_NAMES[month - 1]} {year}", "cal:noop"),
+            (i18n.fmt_month_year(month, year), "cal:noop"),
             ("›", f"cal:nav:{next_y}-{next_m:02d}") if (next_y, next_m) <= _shift_month(today.year, today.month, 12)
             else (" ", "cal:noop"),
         ],
-        [(w, "cal:noop") for w in _WEEKDAY_HEADERS],
+        [(w, "cal:noop") for w in i18n.cal_headers()],
     ]
     for week in weeks:
         row = []
@@ -1166,11 +1251,37 @@ def build_calendar_kb(year: int, month: int, min_date: "datetime.date | None" = 
 # Conversation
 # --------------------------------------------------------------------------
 
-GREETING = "Jai Swaminarayan! 🙏\nTap the button below to share your phone number."
-PHONE_HELP = "Please tap the <b>📱 Share my phone number</b> button, or type your 10-digit number."
-SIDE_NAMES = {"e": "Bhaiyo (E-Side)", "i": "Bheno (I-Side)"}
-SIDE_SHORT = {"e": "Bhaiyo", "i": "Bheno"}
-CANCEL_TEXT = "❌ Cancel"
+GREETING = N("Jai Swaminarayan! 🙏\nTap the button below to share your phone number.")
+PHONE_HELP = N("Please tap the <b>📱 Share my phone number</b> button, or type your 10-digit number.")
+SIDE_NAMES = {"e": N("Bhaiyo (E-Side)"), "i": N("Bheno (I-Side)")}
+SIDE_SHORT = {"e": N("Bhaiyo"), "i": N("Bheno")}
+# The form's own wording of the side (a form VALUE: sent to the form as is; shown translated).
+_SIDE_LABEL_SHOWN = {"e": N("E-Side (Bhaiyo)"), "i": N("I-Side (Bheno)")}
+CANCEL_TEXT = N("❌ Cancel")
+
+
+def _side_name(side, default: str = "") -> str:
+    """'Bhaiyo (E-Side)' in the current language."""
+    return T_dyn(SIDE_NAMES[side]) if side in SIDE_NAMES else default
+
+
+def _lang_btn() -> tuple:
+    """The one-tap language button: it names the OTHER language, in that
+    language's own script (never translated)."""
+    other = "gu" if current_lang() == "en" else "en"
+    return ("🌐 " + i18n.LANG_NAMES[other], f"lang:{other}")
+
+
+def _greeting(u: dict) -> str:
+    """The first greeting. Until a volunteer has chosen a language it ends
+    with one line in Gujarati that says how to get Gujarati (the only
+    bilingual screen)."""
+    text = T_dyn(GREETING)
+    if GUJARATI_ENABLED and "lang" not in u and current_lang() == "en":
+        hint = getattr(i18n.lang_gu, "FIRST_GREETING_HINT", "")
+        if hint:
+            text += "\n\n" + hint  # one Gujarati line: "to read in Gujarati, tap 🌐 ગુજરાતી below"
+    return text
 _SIDE_TYPED = {
     "e": {"bhaiyo", "bhaio", "bhaiyao", "bhai", "men", "man", "male", "gents", "gent", "e", "eside",
           "bhaiyoeside", "esidebhaiyo"},
@@ -1183,21 +1294,26 @@ def _phone_kb(u: dict):
     """The share-my-number keyboard; a profile change adds a Cancel key."""
     markup = contact_kb()
     if "_np" in u:
-        markup["keyboard"].append([{"text": CANCEL_TEXT}])
+        markup["keyboard"].append([{"text": T_dyn(CANCEL_TEXT)}])
+    elif GUJARATI_ENABLED:
+        # First sign-up screen: a keyboard key cannot carry a callback, so the
+        # key's own label comes back as a typed message ("🌐 ગુજરાતી").
+        markup["keyboard"].append([{"text": _lang_btn()[0]}])
     return markup
 
 
 def start_profile(chat_id, note=""):
     u = get_user(chat_id)
     if "_np" in u:
-        text = "Let's update your details.\nTap the button below to share your phone number."
+        text = T("Let's update your details.\nTap the button below to share your phone number.")
     else:
-        text = GREETING
+        text = _greeting(u)
         pending = u.get("_pending_trade")
         if pending and SWAP_ENABLED:
             found = _find_trade(pending)
             who = html.escape(_full_name(found[1]), quote=False) if found else ""
-            text = f"{who or 'Someone'} asked you to swap a shift. First, a quick one-time sign-up.\n\n" + text
+            text = (T("{name} asked you to swap a shift. First, a quick one-time sign-up.", name=who) if who
+                    else T("Someone asked you to swap a shift. First, a quick one-time sign-up.")) + "\n\n" + text
     send_message(chat_id, _with_note(note, text), _phone_kb(u))
 
 
@@ -1205,7 +1321,7 @@ def _typed_phone(text) -> str:
     """A typed US number as '1XXXXXXXXXX', or '' when it is not clearly one.
     10 digits, or 11 starting with 1. In a sentence ('I am 75, call
     9295550100') only when exactly one run of 10-11 digits is in it."""
-    raw = str(text or "")
+    raw = i18n.gu_digits(text)
 
     def ok(d):
         return "1" + d if len(d) == 10 else (d if len(d) == 11 and d.startswith("1") else "")
@@ -1230,8 +1346,9 @@ def _pretty_phone(phone) -> str:
 def ask_phone_check(chat_id, u: dict, note: str = "") -> None:
     """A typed number can have a typo: show it back before saving it."""
     u["step"] = "phone_check"
-    send_message(chat_id, _with_note(note, f"Is this your number? <b>{_pretty_phone(u.get('_guess_phone'))}</b>"),
-                 _signup_kb(u, [[("✅ Yes", "phone:yes")], [("✏️ No, type it again", "phone:no")]]))
+    send_message(chat_id, _with_note(note, T("Is this your number? <b>{phone}</b>",
+                                             phone=_pretty_phone(u.get('_guess_phone')))),
+                 _signup_kb(u, [[(T("✅ Yes"), "phone:yes")], [(T("✏️ No, type it again"), "phone:no")]]))
 
 
 def save_phone(chat_id, u: dict, phone: str, from_user=None) -> None:
@@ -1242,20 +1359,20 @@ def save_phone(chat_id, u: dict, phone: str, from_user=None) -> None:
         u["step"] = "side"
     # A message carries either inline buttons or the keyboard removal, never
     # both, so the share-my-number keyboard is taken away with its own line.
-    send_message(chat_id, "Thanks! 🙏", remove_kb())
+    send_message(chat_id, T("Thanks! 🙏"), remove_kb())
     resume_signup(chat_id, u, from_user)
 
 
 def ask_side(chat_id, note=""):
     send_message(
         chat_id,
-        _with_note(note, "Are you Bhaiyo or Bheno?"),
-        _signup_kb(get_user(chat_id), [[(SIDE_NAMES["e"], "side:e"), (SIDE_NAMES["i"], "side:i")]]),
+        _with_note(note, T("Are you Bhaiyo or Bheno?")),
+        _signup_kb(get_user(chat_id), [[(_side_name("e"), "side:e"), (_side_name("i"), "side:i")]]),
     )
 
 
 def typed_side(text) -> str:
-    key = "".join(ch for ch in str(text or "").lower() if ch.isalnum())
+    key = "".join(ch for ch in to_latin(text).lower() if ch.isalnum())
     for side, words in _SIDE_TYPED.items():
         if key in words:
             return side
@@ -1267,11 +1384,11 @@ def ask_name_confirm(chat_id, guess_first, guess_last, note=""):
         name = html.escape(f"{guess_first} {guess_last}".strip(), quote=False)
         send_message(
             chat_id,
-            _with_note(note, f"Is your name <b>{name}</b>?"),
-            _signup_kb(get_user(chat_id), [[("✅ Yes", "name:yes")], [("✏️ No, type it again", "name:no")]]),
+            _with_note(note, T("Is your name <b>{name}</b>?", name=name)),
+            _signup_kb(get_user(chat_id), [[(T("✅ Yes"), "name:yes")], [(T("✏️ No, type it again"), "name:no")]]),
         )
     else:
-        send_message(chat_id, "What's your first name?")
+        send_message(chat_id, T("What's your first name?") + _name_hint())
 
 
 def ask_last_name_only(chat_id, guess_first, note=""):
@@ -1283,8 +1400,8 @@ def ask_last_name_only(chat_id, guess_first, note=""):
     # the first name, ask just for the last name.
     send_message(
         chat_id,
-        _with_note(note, f"Hi {html.escape(guess_first, quote=False)}. What is your <b>last name</b>?"),
-        _signup_kb(get_user(chat_id), [[("Let me type my full name", "name:no")]]),
+        _with_note(note, T("Hi {first}. What is your <b>last name</b>?", first=html.escape(guess_first, quote=False)) + _name_hint()),
+        _signup_kb(get_user(chat_id), [[(T("Let me type my full name"), "name:no")]]),
     )
 
 
@@ -1298,6 +1415,8 @@ def ask_name_step(chat_id, u: dict, from_user=None) -> None:
         first = " ".join(words[:-1])  # 'Himani Patel' + 'Patel'
     if _too_short(first) or len(f"{first} {last}") > NAME_MAX or typed_yes(first) or typed_no(first):
         first = last = ""
+    if _other_script(first) or _other_script(last):
+        first = last = ""  # Telegram's own name is not in English letters: ask them to type it
     if _too_short(last) or last.casefold() == first.casefold():
         last = ""
     u.pop("_guess_first", None)
@@ -1327,7 +1446,7 @@ def resume_signup(chat_id, u: dict, from_user=None, note: str = "") -> None:
         if step == "phone_check" and u.get("_guess_phone"):
             ask_phone_check(chat_id, u, note)
         elif step == "phone" and note:
-            send_message(chat_id, _with_note(note, PHONE_HELP), _phone_kb(u))
+            send_message(chat_id, _with_note(note, T_dyn(PHONE_HELP)), _phone_kb(u))
         else:
             u["step"] = "phone"
             start_profile(chat_id, note)
@@ -1356,9 +1475,10 @@ def show_profile(chat_id, u: dict) -> None:
     name = html.escape(_full_name(u), quote=False)
     send_message(
         chat_id,
-        f"Name: <b>{name}</b>\nPhone: …{_phone4(u.get('phone'))}\n"
-        f"Side: {SIDE_NAMES.get(u.get('side'), '')}\n\nDo you want to change these?",
-        kb([[("Yes, change them", "profile:reset")], [("No, go back", "latest:menu:")]]),
+        T("Name: <b>{name}</b>\nPhone: …{last4}\nSide: {side}\n\nDo you want to change these?",
+          name=name, last4=_phone4(u.get('phone')), side=_side_name(u.get('side'))),
+        kb([[(T("Yes, change them"), "profile:reset")], [(T("No, go back"), "latest:menu:")]]
+           + ([[_lang_btn()]] if GUJARATI_ENABLED else [])),
     )
 
 
@@ -1369,15 +1489,15 @@ def cancel_profile_change(chat_id, u: dict) -> None:
         u.pop(key, None)
     reset_answers(u)
     if keyboard_up:
-        send_message(chat_id, "Nothing was changed.", remove_kb())
+        send_message(chat_id, T("Nothing was changed."), remove_kb())
     else:
-        u["_hello"] = "Nothing was changed.\n"
+        u["_hello"] = T("Nothing was changed.") + "\n"
     ask_entry_choice(chat_id)
 
 
 def stale_button(chat_id, u: dict, from_user=None) -> None:
     """A sign-up button tapped when it no longer applies: change nothing."""
-    msg = "That button is from an earlier step."
+    msg = T("That button is from an earlier step.")
     step = u.get("step")
     if not has_profile(u) or step in SIGNUP_STEPS:
         resume_signup(chat_id, u, from_user, msg)
@@ -1386,7 +1506,7 @@ def stale_button(chat_id, u: dict, from_user=None) -> None:
         u["_hello"] = msg + "\n"
         ask_entry_choice(chat_id)
     else:
-        send_message(chat_id, msg, kb([[("🏠 Menu", "latest:menu:")]]))
+        send_message(chat_id, msg + " " + T_dyn(STALE_NEXT), kb([[(T("🏠 Menu"), "latest:menu:")]]))
 
 
 _SERVICE_KEYS = ("pinned_message", "new_chat_members", "left_chat_member", "new_chat_title", "new_chat_photo",
@@ -1397,7 +1517,7 @@ def handle_other(chat_id, u: dict, message: dict, from_user=None) -> None:
     """A photo, voice note, sticker ... : nothing the bot can read."""
     if any(k in message for k in _SERVICE_KEYS):
         return
-    msg = "Please use the buttons, or type your answer."
+    msg = T("Please use the buttons, or type your answer.")
     step = u.get("step")
     if not has_profile(u) or step in SIGNUP_STEPS:
         resume_signup(chat_id, u, from_user, msg)
@@ -1406,22 +1526,25 @@ def handle_other(chat_id, u: dict, message: dict, from_user=None) -> None:
         u["_hello"] = msg + "\n"
         ask_entry_choice(chat_id)
     else:
-        send_message(chat_id, msg, kb([[("🏠 Menu", "latest:menu:")]]))
+        send_message(chat_id, msg, kb([[(T("🏠 Menu"), "latest:menu:")]]))
 
 
 def cancel_enabled() -> bool:
     return bool(FIELD_IDS.get("request_type"))
 
 
-MENU_SICK = "🤒 I can't come today or tomorrow"
-MENU_PLANNED = "📅 I'll be away on a later date"
-MENU_CANCEL = "↩️ I can come after all"
+# After a line such as "That button is from an earlier step." that stands alone (no menu and no
+# question follows it): what to do next.
+STALE_NEXT = N("Please answer the newest message, or tap 🏠 Menu.")
+MENU_SICK = N("🤒 I can't come today or tomorrow")
+MENU_PLANNED = N("📅 I'll be away on a later date")
+MENU_CANCEL = N("↩️ I can come after all")
 MENU_CANCEL_OTHER = MENU_CANCEL  # one label: it opens the list of absences
-MENU_MINE = "🗓 My absences"
-MENU_SWAP = "🔁 Swap my shift"
-LATEST_CHANGE = "✏️ Change dates"
-LATEST_CANCEL = "↩️ I can come after all"
-LATEST_UNDO = "🤒 Undo: I can't come"
+MENU_MINE = N("🗓 My absences")
+MENU_SWAP = N("🔁 Swap my shift")
+LATEST_CHANGE = N("✏️ Change dates")
+LATEST_CANCEL = N("↩️ I can come after all")
+LATEST_UNDO = N("🤒 Undo: I can't come")
 BACK_IN_LABELS = {
     "sent": "Sent",
     "applied": "You're back on the schedule",
@@ -1453,7 +1576,7 @@ def start_undo_cancel(chat_id, u: dict, ref: str) -> None:
     reqs = u.get("requests") or []
     rec = next((r for r in reqs if r.get("ref") == ref), None)
     if not rec:
-        _menu_with_note(chat_id, u, NOTE_STALE)
+        _menu_with_note(chat_id, u, T_dyn(NOTE_STALE))
         return
     if rec.get("kind") == "absence":
         absence = rec
@@ -1474,18 +1597,18 @@ def start_undo_cancel(chat_id, u: dict, ref: str) -> None:
         _menu_with_note(chat_id, u, _off_note(off))
         return
     if not cancelled or done:
-        _menu_with_note(chat_id, u, "That absence is not cancelled.")
+        _menu_with_note(chat_id, u, T("That absence is not cancelled."))
         return
     src = back or absence
     try:
         first = datetime.date.fromisoformat(src["first"])
         last = datetime.date.fromisoformat(src["last"])
     except (KeyError, TypeError, ValueError):
-        _menu_with_note(chat_id, u, NOTE_STALE)
+        _menu_with_note(chat_id, u, T_dyn(NOTE_STALE))
         return
     first = max(first, _today())
     if last < first:
-        _menu_with_note(chat_id, u, NOTE_PASSED)
+        _menu_with_note(chat_id, u, T_dyn(NOTE_PASSED))
         return
     reset_answers(u)
     u["_undo"] = key
@@ -1536,14 +1659,16 @@ def ask_entry_choice(chat_id):
     if SWAP_ENABLED:
         waiting_line, rows = _swap_menu(chat_id, u)
     text, rows = _menu_parts(u, hello, waiting_line, rows)
+    if GUJARATI_ENABLED:
+        rows = rows + [[_lang_btn()]]  # always the last row; not one of the menu's seven
     send_message(chat_id, text, kb(rows))
 
 
 def ask_cancel_start(chat_id):
     send_message(
         chat_id,
-        "Glad you can make it! Is it one day, or multiple days?",
-        kb([[("Just one day", "days:one"), ("Multiple days", "days:multi")]]),
+        T("Glad you can make it! Is it one day, or multiple days?"),
+        kb([[(T("Just one day"), "days:one"), (T("Multiple days"), "days:multi")]]),
     )
 
 
@@ -1570,32 +1695,45 @@ def after_dates(chat_id, u):
         ask_reason(chat_id)
 
 
+_SICKDAY_BTNS = {
+    ("today", "full"): N("Today · whole day"), ("tomorrow", "full"): N("Tomorrow · whole day"),
+    ("today", "am"): N("Today · ☀️ Morning"), ("tomorrow", "am"): N("Tomorrow · ☀️ Morning"),
+    ("today", "pm"): N("Today · 🌙 Afternoon"), ("tomorrow", "pm"): N("Tomorrow · 🌙 Afternoon"),
+}
+
+
+def _sick_day_screen():
+    """(text, buttons) of the first question of "I can't come today or tomorrow"."""
+    today = _today()
+    tomorrow = today + datetime.timedelta(days=1)
+    if TODAY_ASK_PART:
+        rows = [[(T_dyn(_SICKDAY_BTNS[("today", key)]), f"sickday:today.{key}"),
+                 (T_dyn(_SICKDAY_BTNS[("tomorrow", key)]), f"sickday:tomorrow.{key}")]
+                for key in ("full", "am", "pm")]
+    else:
+        rows = [[(T("Today"), "sickday:today"), (T("Tomorrow"), "sickday:tomorrow")]]
+    rows += [[(T("📅 Another day"), "entry:planned")], [(T("🏠 Menu"), "latest:menu:")]]
+    return (T("Which day can't you come?\nToday is <b>{today}</b>. Tomorrow is <b>{tomorrow}</b>.",
+              today=_nice(today), tomorrow=_nice(tomorrow)), kb(rows))
+
+
 def ask_sick_day(chat_id, u):
     """First question of "I can't come today or tomorrow": day and part of
     the day in one tap."""
     u["answers"] = {}
     u.pop("_range_start", None)
     u["step"] = "sickday"
-    today = _today()
-    tomorrow = today + datetime.timedelta(days=1)
-    if TODAY_ASK_PART:
-        rows = [[(f"Today · {label}", f"sickday:today.{key}"), (f"Tomorrow · {label}", f"sickday:tomorrow.{key}")]
-                for key, label in (("full", "whole day"), ("am", "☀️ Morning"), ("pm", "🌙 Afternoon"))]
-    else:
-        rows = [[("Today", "sickday:today"), ("Tomorrow", "sickday:tomorrow")]]
-    rows += [[("📅 Another day", "entry:planned")], [("🏠 Menu", "latest:menu:")]]
-    send_message(chat_id, "Which day can't you come?\n"
-                          f"Today is <b>{_nice(today)}</b>. Tomorrow is <b>{_nice(tomorrow)}</b>.", kb(rows))
+    send_message(chat_id, *_sick_day_screen())
 
 
-PART_BUTTONS = {"full": "Whole day", "am": "☀️ Morning (AM)", "pm": "🌙 Afternoon (PM)"}
+PART_BUTTONS = {"full": N("Whole day"), "am": N("☀️ Morning (AM)"), "pm": N("🌙 Afternoon (PM)")}
 
 
 def ask_today_part(chat_id):
     send_message(
         chat_id,
-        "Which part of the day?",
-        kb([[(PART_BUTTONS[k], f"sickpart:{k}")] for k in ("full", "am", "pm")] + [[("🏠 Menu", "latest:menu:")]]),
+        T("Which part of the day?"),
+        kb([[(T_dyn(PART_BUTTONS[k]), f"sickpart:{k}")] for k in ("full", "am", "pm")] + [[(T("🏠 Menu"), "latest:menu:")]]),
     )
 
 
@@ -1622,7 +1760,7 @@ _OTHER_DAY_RE = re.compile(
     r"|\b" + _MONTH_RE + r"\.?\s+\d|\b\d{1,2}\s+(?:of\s+)?" + _MONTH_RE + r"\b")
 _CANT_COME_RE = re.compile(r"\b(?:i\s+)?(?:can't|cant|cannot|can not|won't|wont)\s+(?:come|make it)\b")
 _DAY_FILLER = {"please", "pls", "plz", "ok", "okay", "yes", "yeah", "ji", "i", "i'm", "im", "am", "sick", "just", "only"}
-WHEN_TAP = "Please tap one of the buttons above. For another day, tap <b>📅 Another day</b>."
+WHEN_TAP = N("Please tap one of the buttons above. For another day, tap <b>📅 Another day</b>.")
 NOTE_OTHER_DAY = "For a day other than today or tomorrow, tap 📅 I'll be away on a later date."
 
 
@@ -1651,7 +1789,7 @@ def parse_quick_absence(text: str):
     Returns None (not a call-out), ("day", date), ("when",) when no day was
     named, or ("other",) when it names any day that is not simply today or
     tomorrow (never guessed: the volunteer is sent to the calendar)."""
-    t = " ".join(str(text or "").lower().replace("\u2019", "'").replace("\u2018", "'").split())
+    t = " ".join(to_latin(text).lower().replace("\u2019", "'").replace("\u2018", "'").split())
     if not any(k in t for k in _QUICK_ABSENCE_TRIGGERS) or any(k in t for k in _QUICK_NOT_ANYWHERE):
         return None
     rest = t
@@ -1687,14 +1825,24 @@ def ask_absence_start(chat_id, lead: str = ""):
     ask_first_day(chat_id, u, lead)
 
 
+def _single_day_text(u) -> str:
+    return (T("Which day can you come after all? Tap a date:") if u.get("_cancel")
+            else T("Which day will you be away? Tap a date:"))
+
+
 def ask_single_day(chat_id, u):
     today = _today()
     u["cal_year"], u["cal_month"] = today.year, today.month
     send_message(
         chat_id,
-        ("Which day can you come after all? Tap a date:" if u.get("_cancel") else "Which day will you be away? Tap a date:"),
+        _single_day_text(u),
         _cal_kb(today.year, today.month),
     )
+
+
+def _first_day_text(u) -> str:
+    return (T("What's the first day you can come after all? Tap a date:") if u.get("_cancel")
+            else T("<b>Tap the day</b> you'll be away.\n(For several days, tap the <b>first</b> day.)"))
 
 
 def ask_first_day(chat_id, u, lead: str = ""):
@@ -1703,8 +1851,7 @@ def ask_first_day(chat_id, u, lead: str = ""):
     u.pop("_range_start", None)
     send_message(
         chat_id,
-        lead + ("What's the first day you can come after all? Tap a date:" if u.get("_cancel")
-                else "<b>Tap the day</b> you'll be away.\n(For several days, tap the <b>first</b> day.)"),
+        lead + _first_day_text(u),
         _cal_kb(today.year, today.month),
     )
 
@@ -1716,78 +1863,86 @@ def ask_last_day(chat_id, u, min_date=None):
         today = _today()
         year, month = today.year, today.month
     u["cal_year"], u["cal_month"] = year, month
-    label = f" (on or after {_nice(min_date)})" if min_date else ""
     send_message(
         chat_id,
-        f"And the last day?{label} Tap a date:",
+        (T("And the last day? (on or after {day}) Tap a date:", day=_nice(min_date)) if min_date
+         else T("And the last day? Tap a date:")),
         _cal_kb(year, month, min_date=min_date),
     )
 
 
 def ask_part_of_day(chat_id):
-    rows = [[(PART_BUTTONS[k], f"part:{k}")] for k in ("full", "am", "pm")]
+    rows = [[(T_dyn(PART_BUTTONS[k]), f"part:{k}")] for k in ("full", "am", "pm")]
     old = _old_absence(get_user(chat_id))
     if old is not None and old.get("first") == old.get("last") and old.get("part_of_day") in _PART_KEY:
         # Step 2 of "Change dates": one tap keeps the part of day they had.
         key = _PART_KEY[old["part_of_day"]]
-        rows = [[(f"✅ Same as before: {_SWAP_PART[key]}", f"part:{key}")]] + [r for r in rows if r[0][1] != f"part:{key}"]
+        rows = ([[(T("✅ Same as before: {choice}", choice=_part_name(key, True)), f"part:{key}")]]
+                + [r for r in rows if r[0][1] != f"part:{key}"])
     send_message(
         chat_id,
-        "Which part of the day?",
-        kb(rows + [[("I can come later that day", "part:after")], [("🏠 Menu", "latest:menu:")]]),
+        T("Which part of the day?"),
+        kb(rows + [[(T("I can come later that day"), "part:after")], [(T("🏠 Menu"), "latest:menu:")]]),
     )
 
 
 def ask_time_text(chat_id):
-    send_message(chat_id, "From what time can you come? (e.g. 6pm)", kb([[("🏠 Menu", "latest:menu:")]]))
+    send_message(chat_id, T("From what time can you come? (e.g. 6pm)"), kb([[(T("🏠 Menu"), "latest:menu:")]]))
+
+
+# Reasons the buttons send to the form (form VALUES, English) and how they are shown.
+_QUICK_REASONS = {"Sick": N("Sick"), "Family": N("Family"), "Car trouble": N("Car trouble")}
+
+
+def _reason_shown(reason: str) -> str:
+    """A reason as the volunteer reads it back: the three button reasons in
+    their language, a typed reason as typed. The form always gets `reason`."""
+    return T_dyn(_QUICK_REASONS[reason]) if reason in _QUICK_REASONS else reason
 
 
 def ask_reason(chat_id):
-    rows = [[("🤒 Sick", "reasonquick:Sick"), ("👪 Family", "reasonquick:Family"), ("🚗 Car", "reasonquick:Car trouble")],
-            [("Skip", "reason:skip")]]
+    rows = [[(T("🤒 Sick"), "reasonquick:Sick"), (T("👪 Family"), "reasonquick:Family"), (T("🚗 Car"), "reasonquick:Car trouble")],
+            [(T("Skip"), "reason:skip")]]
     old = _old_absence(get_user(chat_id))
     if old is not None and (old.get("reason") or "").strip():
         # Step 2 of "Change dates": one tap keeps the reason they gave.
-        short = old["reason"].strip()
-        rows.insert(0, [(f"✅ Same as before: {short[:24] + ('…' if len(short) > 24 else '')}", "reason:same")])
-    send_message(chat_id, "Why? <b>Type</b> a few words, or tap a button.", kb(rows))
+        short = _reason_shown(old["reason"].strip())
+        rows.insert(0, [(T("✅ Same as before: {choice}", choice=short[:24] + ('…' if len(short) > 24 else '')), "reason:same")])
+    send_message(chat_id, T("Why? <b>Type</b> a few words, or tap a button."), kb(rows))
+
+
+# The form's part-of-day VALUES as the old summary screen shows them.
+_FORM_PART_SHOWN = {"Full day": N("Full day"), "AM only": N("AM only"), "PM only": N("PM only")}
 
 
 def summary_text(u: dict) -> str:
     a = u["answers"]
-    side_label = SIDE_LABELS[u["side"]]
+    side_label = T_dyn(_SIDE_LABEL_SHOWN[u["side"]])
     one = a["one_or_multiple"] == "Just one day"
     dates = _nice(a["single_day"]) if one else _nice_range(a["first_day"], a["last_day"])
-    who = f"{html.escape(u['first_name'], quote=False)} {html.escape(u['last_name'], quote=False)} · {side_label}"
+    who = T("{name} · {side}", name=f"{html.escape(u['first_name'], quote=False)} {html.escape(u['last_name'], quote=False)}",
+            side=side_label)
     if u.get("_cancel"):
         return (
-            f"<b>Cancelling your absence</b>\n"
+            T("<b>Cancelling your absence</b>") + "\n"
             f"{who}\n"
             f"📅 {dates}\n\n"
-            f"You'll be marked available again for {'that day' if one else 'those days'}."
+            + (T("You'll be marked available again for that day.") if one
+               else T("You'll be marked available again for those days."))
         )
     part = a.get("part_of_day") or ""
     if part == PART_LABELS["after"]:
-        part = f"Available from {html.escape(a.get('time_text', ''), quote=False)}"
-    when = f"{dates} · {part}" if part else dates
-    if u.get("_swap", {}).get("instead"):
-        sw = u["_swap"]
-        return (
-            f"<b>{'Trading a shift' if sw.get('kind') == 'trade' else 'Swapping a shift'}</b>\n"
-            f"{who}\n"
-            f"🔴 You give up: {when}\n"
-            f"🟢 You take: {html.escape(sw['instead'], quote=False)}\n\n"
-            + (f"Approved by {html.escape(sw['by'], quote=False)}. Submitting marks you off the shift "
-               "you're giving up, and a coordinator adds you to the new one."
-               if sw.get("by") else
-               "You'll be marked off the shift you're giving up. A coordinator "
-               "confirms the new one.")
-        )
-    reason = a.get("reason") or ""
-    reason_line = f"📝 {html.escape(reason, quote=False)}\n" if reason else ""
-    mode_line = "\nMode: Direct submit" if u.get("mode") == "B" else ""
+        part = T("Available from {time}", time=html.escape(a.get('time_text', ''), quote=False))
+    elif part in _FORM_PART_SHOWN:
+        part = T_dyn(_FORM_PART_SHOWN[part])
+    when = T("{day} · {part}", day=dates, part=part) if part else dates
+    # (final review: the one-screen summary of a swap was removed. "_swap" with "instead" only ever
+    #  exists on the temporary copy that _swap_form hands to new_request, never on a screen.)
+    reason = _reason_shown(a.get("reason") or "")
+    reason_line = T("📝 {reason}", reason=html.escape(reason, quote=False)) + "\n" if reason else ""
+    mode_line = "\n" + T("Mode: Direct submit") if u.get("mode") == "B" else ""
     return (
-        f"<b>Reporting an absence</b>\n"
+        T("<b>Reporting an absence</b>") + "\n"
         f"{who}\n"
         f"📅 {when}\n"
         f"{reason_line}"
@@ -1808,19 +1963,19 @@ def _passed_at_last_step(chat_id, u: dict) -> bool:
     if u.get("_cancel"):
         if last >= today:
             return False
-        _menu_with_note(chat_id, u, "That day has passed.")
+        _menu_with_note(chat_id, u, T_dyn(NOTE_PASSED))
         return True
     if first >= today:
         return False
     keep = {k: v for k, v in a.items() if k.startswith("_")}
     if one and first == today - datetime.timedelta(days=1) and not keep:
-        send_message(chat_id, "That day has passed.")
+        send_message(chat_id, T_dyn(NOTE_PASSED))
         ask_sick_day(chat_id, u)  # "today" was yesterday
         return True
     u["answers"] = keep
     for key in ("_range_start", "_td", "_far"):
         u.pop(key, None)
-    ask_absence_start(chat_id, "That day has passed.\n")
+    ask_absence_start(chat_id, T_dyn(NOTE_PASSED) + "\n")
     return True
 
 
@@ -1829,14 +1984,14 @@ def ask_confirm(chat_id, u):
         send_message(
             chat_id,
             summary_text(u),
-            kb([[("Submit", "confirm:yes"), ("Start over", "confirm:no")]]),
+            kb([[(T("Submit"), "confirm:yes"), (T("Start over"), "confirm:no")]]),
         )
         return
     # Prefilled-link mode: the button opens the form directly, so there is no
     # separate "here is your link" message to find and tap.
     if not _answers_ok(u):
         # Never store or show a blank request (old button after a reset).
-        _menu_with_note(chat_id, u, NOTE_STALE)
+        _menu_with_note(chat_id, u, T_dyn(NOTE_STALE))
         return
     if _passed_at_last_step(chat_id, u):
         return
@@ -1848,35 +2003,40 @@ def ask_confirm(chat_id, u):
     ref = new_request(chat_id, u)
     u["_last_ref"] = ref  # the one request "/start sent" may mark as sent
     _after_new_request(u, ref)
-    rows = [[{"text": "👉 Open form and press Submit", "url": build_prefill_url(u, ref)}]]
-    tail = "\n\n⚠️ <b>Not sent yet.</b> Tap 👉 below, then press <b>Submit</b> on the form."
+    send_message(chat_id, *_confirm_screen(u, ref))
+
+
+def _confirm_screen(u: dict, ref):
+    """(text, buttons) of the last-step screen for the answers in `u`, worded
+    in the current language. Changes nothing, so it can be shown again (after
+    a language switch) without making a second request."""
+    rows = [[{"text": T("👉 Open form and press Submit"), "url": build_prefill_url(u, ref)}]]
+    tail = "\n\n" + T("⚠️ <b>Not sent yet.</b> Tap 👉 below, then press <b>Submit</b> on the form.")
     when = html.escape(request_summary(u), quote=False)
-    if u.get("_swap", {}).get("instead"):
-        body = summary_text(u)
-    elif u.get("_cancel"):
-        head = "<b>Cancelling your absence</b>"
+    if u.get("_cancel"):
+        head = T("<b>Cancelling your absence</b>")
         if u.get("_change"):
             # "Change dates": step 1 cancels the old request, step 2 reports new dates.
-            head = "<b>Step 1 of 2:</b> cancelling your absence"
-            tail += f" Then tap <b>{REPORT_NEW}</b>."
-            rows.append([{"text": REPORT_NEW, "callback_data": "change:new"}])
-        body = f"{head}\nYou'll be back on the schedule for {when}."
+            head = T("<b>Step 1 of 2:</b> cancelling your absence")
+            tail += " " + T("Then tap <b>{button}</b>.", button=T_dyn(REPORT_NEW))
+            rows.append([{"text": T_dyn(REPORT_NEW), "callback_data": "change:new"}])
+        body = head + "\n" + T("You'll be back on the schedule for {when}.", when=when)
         keep = _parse_mdy(u["answers"].get("_keep_until"))
         if keep:
-            body += f" You stay marked off until {_nice(keep)}."
+            body += " " + T("You stay marked off until {day}.", day=_nice(keep))
     else:
         reason = (u["answers"].get("reason") or "").strip()
         if reason:
-            when += " · " + html.escape(reason, quote=False)
-        body = ("<b>Marking you off again</b>" if u.get("_undo") else "<b>Reporting an absence</b>") + f"\n{when}"
-    rows.append([{"text": "🏠 Menu", "callback_data": "confirm:no"}])
+            when = T("{when} · {reason}", when=when, reason=html.escape(_reason_shown(reason), quote=False))
+        body = (T("<b>Marking you off again</b>") if u.get("_undo") else T("<b>Reporting an absence</b>")) + f"\n{when}"
+    rows.append([{"text": T("🏠 Menu"), "callback_data": "confirm:no"}])
     markup = {"inline_keyboard": rows}
     hint = ""
     if RECEIPT_LINK_HINT and ref:
         # Telegram cannot show text below a button, so this is the message's
         # last line, which sits right above the button.
-        hint = "\n<i>After Submit, tap Back to Telegram on the thank-you page to get a receipt.</i>"
-    send_message(chat_id, body + tail + hint, markup)
+        hint = "\n" + T("<i>After Submit, tap Back to Telegram on the thank-you page to get a receipt.</i>")
+    return body + tail + hint, markup
 
 
 # --------------------------------------------------------------------------
@@ -1957,10 +2117,22 @@ def build_prefill_url(u: dict, ref: "str | None" = None) -> str:
 _RESULT_STATUS = {"applied": "Applied", "needsreview": "NeedsReview", "pending": "Pending"}
 _STATUS_AFTER_RESULT = {"Applied": "applied", "NeedsReview": "review", "Pending": "pending"}
 _PART_SHORT = {
-    PART_LABELS["full"]: "Whole day",
-    PART_LABELS["am"]: "Morning (AM)",
-    PART_LABELS["pm"]: "Afternoon (PM)",
+    PART_LABELS["full"]: N("Whole day"),
+    PART_LABELS["am"]: N("Morning (AM)"),
+    PART_LABELS["pm"]: N("Afternoon (PM)"),
 }
+
+
+# The same three, as worded on a button that also carries a date (English: the same words).
+_PART_BUTTON = {"am": Nb("Morning (AM)"), "pm": Nb("Afternoon (PM)"), "full": Nb("Whole day")}
+
+
+def _part_short(part: str, button: bool = False) -> str:
+    """A form part-of-day value ('AM only') in the current language's words
+    ('Morning (AM)'); anything else comes back as it is."""
+    if part not in _PART_SHORT:
+        return part
+    return Tb_dyn(_PART_SHORT[part]) if button else T_dyn(_PART_SHORT[part])
 MY_STATUS_LABELS = {
     "sent": "Sent",
     "applied": "Done, you're marked off",
@@ -2008,13 +2180,13 @@ def request_summary(u: dict) -> str:
         part = a.get("part_of_day") or ""
         if u.get("_cancel"):
             # A cancel names the part only when it is half a day (AM or PM).
-            short = _PART_SHORT.get(part, "") if part in (PART_LABELS["am"], PART_LABELS["pm"]) else ""
+            short = _part_short(part) if part in (PART_LABELS["am"], PART_LABELS["pm"]) else ""
         elif part == PART_LABELS["after"]:
-            short = f"From {a.get('time_text', '').strip()}".strip()
+            short = T("From {time}", time=a.get('time_text', '').strip()).strip()
         else:
-            short = _PART_SHORT.get(part, part)
+            short = _part_short(part)
         if short:
-            text = f"{text} · {short}"
+            text = T("{day} · {part}", day=text, part=short)
         return text
     return _nice_range(a.get("first_day", ""), a.get("last_day", ""))
 
@@ -2041,7 +2213,9 @@ def new_request(chat_id, u: dict) -> "str | None":
             "time_text": a.get("time_text", "") or "",
             "first": first.isoformat() if first else "",
             "last": last.isoformat() if last else "",
-            "summary": request_summary(u),
+            # English, for the coordinators, the email and older builds. What the
+            # volunteer reads is worded from "sum" in their own language (_summary_words).
+            "summary": _summary_en(u),
             "created": _utcnow().isoformat(timespec="seconds"),
             "status": "opened",
             "seen": [],
@@ -2056,14 +2230,45 @@ def new_request(chat_id, u: dict) -> "str | None":
             rec["replaces"] = a["_replaces"]
         if not u.get("_cancel") and u.get("_swap", {}).get("instead"):
             rec["swap"] = u["_swap"]["instead"]
+            if isinstance(u["_swap"].get("take"), dict):
+                rec["swap_take"] = u["_swap"]["take"]  # the same shift as data (shown in the reader's language)
             rec["swap_who"] = f"{_full_name(u)} · {SIDE_NAMES.get(u.get('side'), '')}"
             if u["_swap"].get("group"):
                 rec["swap_group"] = u["_swap"]["group"]
+        if first and last:
+            rec["sum"] = _sum_data(first, last, rec["part_of_day"], rec["time_text"], multi=not one)
         reqs = u.setdefault("requests", [])
         reqs.append(rec)
         _ref_index[ref] = chat_id
         _trim_requests(reqs, rec)
     return ref
+
+
+@english
+def _summary_en(u: dict) -> str:
+    return request_summary(u)
+
+
+def _sum_data(first, last, part: str, time_text: str, multi: bool = False) -> dict:
+    """What a request's one-line summary says, as data (dates, the form's
+    part-of-day value, the typed time): no words of any language."""
+    return {"f": first.isoformat(), "l": last.isoformat(), "p": part or "", "t": time_text or "", "m": bool(multi)}
+
+
+def _summary_words(rec: dict, kind: str) -> str:
+    """A request's one-line summary in the current language, from its data.
+    Records made before "sum" existed fall back to their stored English text."""
+    s = rec.get("sum")
+    if isinstance(s, dict):
+        try:
+            first, last = datetime.date.fromisoformat(s["f"]), datetime.date.fromisoformat(s["l"])
+        except (KeyError, TypeError, ValueError):
+            first = None
+        if first is not None:
+            if s.get("m"):
+                return _nice_range(_fmt_date(first), _fmt_date(last))
+            return _form_summary(kind, first, last, s.get("p") or "", s.get("t") or "")
+    return rec.get("summary", "")
 
 
 def _trim_requests(reqs: list, keep: dict) -> None:
@@ -2128,23 +2333,23 @@ def mark_latest_sent(u: dict) -> "dict | None":
 def receipt_text(rec) -> str:
     when = _esc(_rec_when(rec))
     if rec.get("kind") == "back_in":
-        return f"Thank you. I will message you here when you are back on the schedule for {when}."
-    return f"Thank you. I will message you here when you are marked off for {when}."
+        return T("Thank you. I will message you here when you are back on the schedule for {when}.", when=when)
+    return T("Thank you. I will message you here when you are marked off for {when}.", when=when)
 
 
 def result_text(kind: str, status: str, summary: str) -> str:
     s = html.escape(summary, quote=False)
     if kind == "back_in":
         if status == "Applied":
-            return f"✅ You're back on the schedule for {s}. See you then!"
+            return T("✅ You're back on the schedule for {when}. See you then!", when=s)
         if status == "Pending":
-            return f"📌 Saved. You'll be put back on the schedule for {s} when the schedule is ready."
-        return f"👀 Received: you can come {s}. A coordinator will check it. Nothing more to do."
+            return T("📌 Saved. You'll be put back on the schedule for {when} when the schedule is ready.", when=s)
+        return T("👀 Received: you can come {when}. A coordinator will check it. Nothing more to do.", when=s)
     if status == "Applied":
-        return f"✅ You're marked off for {s}. Thank you for letting us know."
+        return T("✅ You're marked off for {when}. Thank you for letting us know.", when=s)
     if status == "Pending":
-        return f"📌 Saved for {s}. You'll be marked off when the schedule is ready."
-    return f"👀 Received for {s}. A coordinator will check it. Nothing more to do."
+        return T("📌 Saved for {when}. You'll be marked off when the schedule is ready.", when=s)
+    return T("👀 Received for {when}. A coordinator will check it. Nothing more to do.", when=s)
 
 
 def result_markup(rec: dict):
@@ -2164,14 +2369,18 @@ def result_markup(rec: dict):
     if rec.get("kind") == "back_in":
         if rec.get("change") and not rec.get("step2_started"):
             # Step 1 of "Change dates" is in: lead straight to step 2.
-            rows = [[(REPORT_NEW, "change:new")]]
+            rows = [[(T_dyn(REPORT_NEW), "change:new")]]
         else:
-            rows = [[(LATEST_UNDO, f"latest:undo:{ref}")]]
+            rows = [[(T_dyn(LATEST_UNDO), f"latest:undo:{ref}")]]
+    elif rec.get("status") in ("applied", "pending", "review", "sent") and rec.get("swap"):
+        # final review: a swap has no "Change dates" (its dates were agreed and approved). The one way
+        # out names the shift; its cancel form tells the coordinators (and the other volunteer).
+        rows = [[(T("↩️ I can come · {when}", when=_rec_when(rec, button=True)), f"latest:cancel:{ref}")]]
     elif rec.get("status") in ("applied", "pending", "review", "sent"):
-        rows = [[(LATEST_CANCEL, f"latest:cancel:{ref}")], [(LATEST_CHANGE, f"latest:change:{ref}")]]
+        rows = [[(T_dyn(LATEST_CANCEL), f"latest:cancel:{ref}")], [(T_dyn(LATEST_CHANGE), f"latest:change:{ref}")]]
     else:
         return None
-    rows.append([("🏠 Menu", "latest:menu:")])
+    rows.append([(T("🏠 Menu"), "latest:menu:")])
     return kb(rows)
 
 
@@ -2180,19 +2389,22 @@ def _normalize_status(value) -> "str | None":
     return _RESULT_STATUS.get(key)
 
 
-def _send_result(chat_id, text, markup) -> None:
+def _send_result(chat_id, text, markup, say=None, ref=None) -> None:
     """The volunteer's result message. For a swap (notes for the coordinators
     are queued) it goes first through the same durable queue, so a restart in
     the middle neither repeats it nor loses the coordinators' TO DO."""
     with _req_lock:
         swap = bool(_group_outbox)
         if swap:
-            _group_outbox.insert(0, (chat_id, text, markup, {}))
+            # (queued as key + params too: worded again, in the volunteer's language, if it has to wait)
+            _group_outbox.insert(0, (chat_id, text, markup,
+                                     {"say": say, "rows": {"f": "result", "a": [ref]}} if say is not None and ref else {}))
     if not swap:
         send_message(chat_id, text, markup)
     _flush_group_outbox()
 
 
+@english
 def apply_result(payload) -> bool:
     """One flow result -> at most one Telegram message. Idempotent per
     ref + status. Unknown codes and unknown statuses are ignored. Returns True
@@ -2218,10 +2430,14 @@ def apply_result(payload) -> bool:
         rec = next((r for r in reqs if r.get("ref") == ref), None)
         if rec is None:
             return False
-        text = _record_result(reqs, rec, status, payload)
+        with use_lang(lang_for(chat_id)):  # the volunteer's language, not this thread's
+            text = _record_result(reqs, rec, status, payload)
     if text is None:
         return False
-    _send_result(chat_id, text, result_markup(rec))
+    with use_lang(lang_for(chat_id)):
+        markup = result_markup(rec)
+    kind = rec.get("kind") or ("back_in" if payload.get("kind") == "back_in" else "absence")
+    _send_result(chat_id, text, markup, {"f": "result", "a": [chat_id, ref, kind, status]}, ref)
     return True
 
 
@@ -2237,6 +2453,7 @@ def _swap_partner_req(rec: dict) -> "dict | None":
     return None
 
 
+@english
 def _queue_group_note(reqs: list, rec: dict, kind: str, status: str) -> None:
     """A form result for an approved swap (caller holds _req_lock; sent later
     by _flush_group_outbox). The coordinators get ONE reply under the swap's
@@ -2270,27 +2487,31 @@ def _queue_group_note(reqs: list, rec: dict, kind: str, status: str) -> None:
             _queue_partner_cancel(target)
 
 
+@english
 def _queue_partner_cancel(target: dict) -> str:
     """One volunteer cancelled their half of a two-person swap: queue a
-    message to the other one and return the extra line for the group note.
-    Caller holds _req_lock."""
+    message to the other one (in THEIR language) and return the extra line
+    for the group note (English). Caller holds _req_lock."""
     esc = lambda v: html.escape(str(v or ""), quote=False)  # noqa: E731
     name, p_shift = esc(target.get("partner_name")), esc(target.get("partner_shift"))
     other = _swap_partner_req(target)
     if other is not None and other.get("status") == "cancelled":
         return f"\n{name} already cancelled their half ({p_shift})."
     submitted = other is not None and (other.get("rid") or other.get("status") != "opened")
-    rows = []
     if other is not None and not submitted:
         other["swap_off"] = True  # the menu stops offering their form
-    if submitted and cancel_enabled():
-        rows.append([("↩️ I can come after all", f"latest:cancel:{other['ref']}")])
-    rows.append([("🏠 Menu", "latest:menu:")])
     owner = users.get(_ref_index.get(target.get("ref"))) or {}
-    first = esc(owner.get("first_name") or str(target.get("swap_who") or "").split(" ")[0]) or "The other volunteer"
-    _group_outbox.append((target["partner_chat"],
-        f"❌ {first} cancelled the swap. Your shift {p_shift} is unchanged if you have not sent your form; "
-        "if you already did, tap ↩️ I can come after all.", kb(rows)))
+    first = esc(owner.get("first_name") or str(target.get("swap_who") or "").split(" ")[0])
+    rows = []
+    if submitted and cancel_enabled():
+        rows.append([[_L(N("↩️ I can come after all")), f"latest:cancel:{other['ref']}"]])
+    mine = _L_esc(_L_partner_shift(target))  # worded in the other volunteer's language when it is sent
+    # (the name is always known: a volunteer without one cannot act before signing up again, and
+    #  "swap_who" is on every swap's record. Should both ever be empty: "the other volunteer".)
+    _queue_say(target["partner_chat"],
+               _L(N("❌ {name} cancelled the swap. Your shift {shift} is unchanged if you have not sent your form; "
+                    "if you already did, tap ↩️ I can come after all."), name=first or _L(N("the other volunteer")), shift=mine),
+               rows + _L_MENU_ROW)
     if submitted:
         return f"\n⚠️ {name} is still marked off {p_shift}."
     return f"\n⚠️ {name} still has {p_shift} (form not sent)."
@@ -2317,6 +2538,8 @@ def _deliver_note(item: dict) -> bool:
         call("editMessageText", {"chat_id": chat, "message_id": item["edit"], "parse_mode": "HTML",
                                  "text": _tag(text), "reply_markup": markup or {"inline_keyboard": []}})
         return True
+    text, markup = _reword(item, chat, text, markup)  # a volunteer: in the language they read NOW
+    markup = _lang_row(chat, markup)  # (a volunteer's chat only; worded when it goes out)
     for _ in range(2):
         payload = {"chat_id": chat, "text": _tag(text), "parse_mode": "HTML"}
         if markup:
@@ -2360,6 +2583,147 @@ def _queue_message(chat, text, markup=None, **extra) -> None:
     queued here, written to disk by _flush_group_outbox before it is sent."""
     with _req_lock:
         _group_outbox.append((chat, text, markup, extra))
+
+
+# i18n (final review): a message for a VOLUNTEER that waits in the durable
+# queue is stored as key + params ("say", and "rows" for its buttons) next to
+# its text. It is worded when it goes out, in the language the volunteer reads
+# THEN (they may have switched while it waited: Telegram down, a restart).
+# The text stays in the entry: it is what an entry queued by the previous
+# build has, and what is sent if the stored key can no longer be worded.
+def _L(key, **kw) -> dict:
+    """A text as data: an N()-marked key and its placeholders (strings, or
+    more of these)."""
+    return {"k": key, "a": kw}
+
+
+def _L_shift(day, part) -> dict:
+    return {"f": "shift", "a": [day, part]}
+
+
+def _L_esc(spec) -> dict:
+    return {"f": "esc", "a": [spec]}
+
+
+def _L_take(take, instead="") -> dict:
+    return {"f": "take", "a": [take, instead]}
+
+
+def _L_req_shift(rec: dict):
+    """_req_shift(rec) as data."""
+    key = _PART_KEY.get(rec.get("part_of_day") or "")
+    if key and rec.get("first") and rec.get("first") == rec.get("last"):
+        try:
+            return _L_shift(_fmt_date(datetime.date.fromisoformat(rec["first"])), key)
+        except ValueError:
+            pass
+    return str(rec.get("summary", ""))
+
+
+def _L_partner_shift(rec: dict):
+    """_partner_shift_words(rec) as data."""
+    if rec.get("partner_day") and rec.get("partner_part"):
+        return _L_shift(rec["partner_day"], rec["partner_part"])
+    return str(rec.get("partner_shift") or "")
+
+
+def _say(spec) -> str:
+    """Word a stored text in the current language."""
+    if spec is None:
+        return ""
+    if isinstance(spec, str):
+        return spec
+    if isinstance(spec, (list, tuple)):
+        return "".join(_say(part) for part in spec)
+    if "k" in spec:
+        return i18n.T_stored(spec["k"], **{name: _say(v) for name, v in (spec.get("a") or {}).items()})
+    f, a = spec.get("f"), spec.get("a") or []
+    if f == "shift":
+        return _shift_text(a[0], a[1])
+    if f == "esc":
+        return _esc(_say(a[0]))
+    if f == "take":
+        return _take_words(a[0], a[1] if len(a) > 1 else "")
+    if f == "result":
+        return _result_say(*a)
+    raise ValueError(f"unknown stored text {f!r}")
+
+
+def _say_kb(rows, chat=None):
+    """Stored buttons -> a keyboard in the current language. A list of rows
+    of [label, callback data] / {"t": label, "url": link}, or one of the
+    fixed keyboards by name."""
+    if rows is None:
+        return None
+    if isinstance(rows, dict):
+        f, a = rows.get("f"), rows.get("a") or []
+        if f == "form":
+            return _form_markup(a[0], a[1] if len(a) > 1 else None)
+        if f == "menu":
+            return _menu_kb()
+        if f == "result":
+            rec = next((r for r in (users.get(chat) or {}).get("requests") or [] if r.get("ref") == a[0]), None)
+            return result_markup(rec) if rec is not None else _menu_kb()
+        raise ValueError(f"unknown stored keyboard {f!r}")
+    out = []
+    for row in rows:
+        out.append([{"text": _say(b["t"]), "url": b["url"]} if isinstance(b, dict)
+                    else {"text": _say(b[0]), "callback_data": b[1]} for b in row])
+    return {"inline_keyboard": out}
+
+
+_L_MENU_ROW = [[[_L(N("🏠 Menu")), "latest:menu:"]]]   # one row, one button: [label, callback data]
+
+
+def _result_say(chat, ref, kind, status, picked=None, email="") -> str:
+    """A flow result's message, worded now from the request it is about."""
+    rec = next((r for r in (users.get(chat) or {}).get("requests") or [] if r.get("ref") == ref), None)
+    if rec is None:
+        raise KeyError("the request of a queued result is gone")
+    return _result_words(rec, kind, status, picked, email)
+
+
+def _result_words(rec: dict, kind: str, status: str, picked=None, email: str = "") -> str:
+    """The whole result message in the current language. picked: what the
+    volunteer first chose in the chat when the form says something else
+    ([first, last, part, time]); email: the masked address a copy goes to."""
+    text = result_text(kind, status, _summary_words(rec, kind))
+    if picked:
+        try:
+            was = _form_summary(kind, datetime.date.fromisoformat(picked[0]), datetime.date.fromisoformat(picked[1]),
+                                picked[2] or "", picked[3] or "")
+        except (TypeError, ValueError, IndexError):
+            was = str(picked[4]) if len(picked) > 4 else ""
+        if was:
+            text += "\n" + T("<i>(You changed it on the form. You first picked {when}.)</i>", when=html.escape(was, quote=False))
+    if kind == "absence" and rec.get("swap"):
+        text += "\n" + T("🔁 Instead: {shift}. A coordinator will confirm your new shift.",
+                         shift=html.escape(_take_words(rec.get("swap_take"), rec["swap"]), quote=False))
+    if email:
+        text += "\n" + T("📧 A copy is on its way to {email}.", email=html.escape(email, quote=False))
+    return text
+
+
+def _queue_say(chat, spec, rows=None, **extra) -> None:
+    """_queue_message for a volunteer: queued as key + params AND as text
+    (worded now, in the language they read now)."""
+    with use_lang(lang_for(chat)):
+        text, markup = _say(spec), _say_kb(rows, chat)
+    _queue_message(chat, text, markup, say=spec, rows=rows, **extra)
+
+
+def _reword(item: dict, chat, text, markup):
+    """(text, keyboard) of a queued entry as it is sent NOW to a volunteer."""
+    if item.get("say") is None or not (_is_chat_id(chat) and chat > 0):
+        return text, markup
+    try:
+        with use_lang(lang_for(chat)):
+            new_text = _say(item["say"])
+            new_markup = _say_kb(item.get("rows"), chat) if item.get("rows") is not None else markup
+        return (new_text or text), new_markup
+    except Exception:  # noqa: BLE001 -- never lose the message: send it as it was worded when queued
+        logger.exception("A queued message could not be worded again; sent as it was queued")
+        return text, markup
 
 
 def _flush_group_outbox() -> None:
@@ -2417,7 +2781,7 @@ def _flush_group_outbox() -> None:
             _flush_busy = False
 
 
-def _record_result(reqs: list, rec: dict, status: str, payload: dict, note: str = "") -> "str | None":
+def _record_result(reqs: list, rec: dict, status: str, payload: dict, picked=None) -> "str | None":
     """Update one request with a flow result (caller holds _req_lock).
     Returns the message to send, or None when nothing should be sent."""
     seen = rec.setdefault("seen", [])
@@ -2436,11 +2800,7 @@ def _record_result(reqs: list, rec: dict, status: str, payload: dict, note: str 
         if target is not None and target.get("kind") == "absence":
             target["status"] = "cancelled"
     _queue_group_note(reqs, rec, kind, status)
-    text = result_text(kind, status, rec.get("summary", "")) + note
-    if kind == "absence" and rec.get("swap"):
-        text += (f"\n🔁 Instead: {html.escape(rec['swap'], quote=False)}. "
-                 "A coordinator will confirm your new shift.")
-    return text
+    return _result_words(rec, kind, status, picked)
 
 
 
@@ -2683,6 +3043,7 @@ def _already_answered(u: dict, kind, first, last, part) -> bool:
         for r in u.get("requests") or [])
 
 
+@english
 def apply_phone_result(payload: dict) -> bool:
     is_owner = _phone_match(payload)
     rid = str(payload.get("rid") or "").strip()
@@ -2697,6 +3058,7 @@ def apply_phone_result(payload: dict) -> bool:
     part = str(payload.get("part") or "").strip()
     time_text = str(payload.get("time") or "").strip()
     when = _utcnow()
+    picked = None
     with _req_lock:
         hit = _rid_seen(rid)
         if hit is not None:
@@ -2707,7 +3069,8 @@ def apply_phone_result(payload: dict) -> bool:
                 # Same response id, but not the phone / kind / dates of the request it belongs to.
                 logger.info("Phone-matched result: repeated response id does not match its request; ignored")
                 return False
-            text = _record_result(u.get("requests") or [], rec, status, payload)
+            with use_lang(lang_for(chat_id)):
+                text = _record_result(u.get("requests") or [], rec, status, payload)
         else:
             by_user = {}
             owners = []
@@ -2745,7 +3108,7 @@ def apply_phone_result(payload: dict) -> bool:
                                 and (not part or not r.get("part_of_day") or r.get("part_of_day") == part)), None)
                     if old is not None and not old.get("again_told"):
                         old["again_told"] = True
-                        _queue_message(owners[0], "You already sent this one. Nothing changed.", _menu_kb())
+                        _queue_say(owners[0], _L(N("You already sent this one. Nothing changed.")), {"f": "menu"})
                 logger.info("Phone-matched result: %d possible volunteers, nobody messaged", len(pool))
                 return False
             chat_id, recs = next(iter(pool.items()))
@@ -2757,32 +3120,42 @@ def apply_phone_result(payload: dict) -> bool:
             # A blank part/time from the flow means "not reported", not "changed".
             form = _form_summary(kind, first, last, part or rec.get("part_of_day", ""),
                                  time_text or rec.get("time_text", ""))
-            note = ""
+            picked = None
             # Compared on the dates themselves, never on stored words (a text
             # written in December reads differently in January: the year).
             if ((rec.get("first"), rec.get("last")) != (first.isoformat(), last.isoformat())
                     or (part and rec.get("part_of_day") and part != rec.get("part_of_day"))
                     or (time_text and rec.get("time_text") and time_text != rec.get("time_text"))):
-                picked = _picked_words(rec, kind)
-                note = f"\n<i>(You changed it on the form. You first picked {html.escape(picked, quote=False)}.)</i>"
-                rec["picked_summary"] = picked
+                pf, pl = _rec_dates(rec)
+                # what was picked in the chat, as data (worded in the volunteer's language when it is sent)
+                picked = ([pf.isoformat(), pl.isoformat(), rec.get("part_of_day", ""), rec.get("time_text", "")]
+                          if pf is not None else ["", "", "", "", rec.get("summary", "")])
+                rec["picked_summary"] = _picked_words(rec, kind)  # English (this thread's language)
                 if kind == "back_in":
                     rec["edited"] = True  # it cancels exactly the days / part the form names (_apply_edited_cancel)
             # Word everything (here and in My absences) from the form's answers.
             rec["summary"] = form
+            rec["sum"] = _sum_data(first, last, part or rec.get("part_of_day", ""), time_text or rec.get("time_text", ""))
             rec["first"], rec["last"] = first.isoformat(), last.isoformat()
             if part:
                 rec["part_of_day"] = part
             _absence_before_result(u.get("requests") or [], rec)
-            text = _record_result(u.get("requests") or [], rec, status, payload, note)
+            with use_lang(lang_for(chat_id)):
+                text = _record_result(u.get("requests") or [], rec, status, payload, picked)
         form_email = clean_email(payload.get("email"))
         if form_email:
             u["email"] = form_email  # remembered, so the next form is pre-filled
     if text is None:
         return False
-    if form_email and queue_confirmation_email(form_email, u, rec, status):
-        text += f"\n📧 A copy is on its way to {html.escape(mask_email(form_email), quote=False)}."
-    _send_result(chat_id, text, result_markup(rec))
+    masked = ""
+    with use_lang(lang_for(chat_id)):
+        if form_email and queue_confirmation_email(form_email, u, rec, status):
+            masked = mask_email(form_email)
+            text += "\n" + T("📧 A copy is on its way to {email}.", email=html.escape(masked, quote=False))
+        markup = result_markup(rec)
+    _send_result(chat_id, text, markup,
+                 {"f": "result", "a": [chat_id, rec.get("ref"), rec.get("kind") or kind, status, picked, masked]},
+                 rec.get("ref"))
     return True
 
 
@@ -2978,7 +3351,7 @@ def upcoming_absences(u: dict, limit: "int | None" = 5) -> list:
 
 
 MY_ABSENCES_MAX = 8
-SHOW_MORE = "Show more ›"
+SHOW_MORE = N("Show more ›")
 
 
 def cancel_waiting(u: dict, rec: dict) -> bool:
@@ -3003,24 +3376,33 @@ def _short_label(rec) -> str:
 def show_my_absences(chat_id, u: dict, start: int = 0) -> None:
     u["step"] = "mine"
     # One row per shift, 8 at a time, "Show more" for the next 8.
-    lines, rows, start, more = _mine_rows(u, start)
+    swap_lines, swap_rows = _swap_menu(chat_id, u) if SWAP_ENABLED and start == 0 else ("", [])
+    # (a swap's form button on the same screen: the absence's form button then names its day)
+    twin = any(isinstance(b, dict) and b.get("url") for row in swap_rows for b in row)
+    lines, rows, start, more = _mine_rows(u, start, twin)
     if more:
-        lines.append(f"…and {more} more")
+        lines.append(T("…and {count} more", count=more))
     if SWAP_ENABLED and start == 0:
         # Swaps in progress: the same lines and buttons as the menu (one
         # wording, one way to stop a swap). A swap whose form went through is
         # the shift's own row above ("... you're marked off · 🔁 swap for ...").
-        swap_lines, swap_rows = _swap_menu(chat_id, u)
         lines += [ln for ln in swap_lines.split("\n") if ln.strip()]
         rows += swap_rows
-    text = "\n".join(lines) if lines else "You have no upcoming absences."
+    if start == 0:
+        # final review: the menu keeps its five core actions and puts what does not fit behind this
+        # screen, so everything the menu can ask for is here too: new dates of a change not reported yet.
+        waiting = change_waiting(u)
+        if waiting is not None and not any(x.get("kind") == "absence" for x in unsent_forms(u)):
+            lines.append(T("⚠️ <b>New dates not reported yet.</b>"))
+            rows += [[(T_dyn(REPORT_NEW), "change:new")], [(T("❌ No new dates"), f"change:none:{waiting['ref']}")]]
+    text = "\n".join(lines) if lines else T("You have no upcoming absences.")
     gone = cancelled_recently(u, active_shifts(u))
     if gone:
-        text += "\n<i>Cancelled recently: " + "; ".join(_esc(g) for g in gone) + "</i>"
-    text += "\n\n<i>Only shows what you reported through this bot.</i>"
+        text += "\n" + T("<i>Cancelled recently: {list}</i>", list="; ".join(_esc(g) for g in gone))
+    text += "\n\n" + T("<i>Only shows what you reported through this bot.</i>")
     if more:
-        rows.append([(SHOW_MORE, f"mine:more:{start + MY_ABSENCES_MAX}")])
-    rows.append([("🏠 Menu", "mine:back")])
+        rows.append([(T_dyn(SHOW_MORE), f"mine:more:{start + MY_ABSENCES_MAX}")])
+    rows.append([(T("🏠 Menu"), "mine:back")])
     send_message(chat_id, text, kb(rows))
 
 
@@ -3039,39 +3421,36 @@ def start_back_in_from(chat_id, u: dict, ref: str, change: bool = False, fallbac
     A button that no longer applies gets one plain sentence and the menu."""
     rec = next((r for r in u.get("requests") or [] if r.get("ref") == ref), None)
     if not rec or rec.get("kind") != "absence" or not cancel_enabled():
-        _menu_with_note(chat_id, u, NOTE_STALE)
+        _menu_with_note(chat_id, u, T_dyn(NOTE_STALE))
         return
     if rec.get("status") == "cancelled":
-        _menu_with_note(chat_id, u, "That absence is already cancelled.")
+        _menu_with_note(chat_id, u, T("That absence is already cancelled."))
         return
     try:
         first = datetime.date.fromisoformat(rec["first"])
         last = datetime.date.fromisoformat(rec["last"])
     except (KeyError, TypeError, ValueError):
-        _menu_with_note(chat_id, u, NOTE_STALE)
+        _menu_with_note(chat_id, u, T_dyn(NOTE_STALE))
         return
     today = _today()
     first = max(first, today)
     if last < first:
-        _menu_with_note(chat_id, u, NOTE_PASSED)
+        _menu_with_note(chat_id, u, T_dyn(NOTE_PASSED))
         return
+    if change and rec.get("swap"):
+        # An old "Change dates" button under a swap's result: a swap is cancelled, not changed.
+        change = False
+        _next_lead[chat_id] = T("A swap can't be changed. You can cancel it here, then start a new one with 🔁 Swap my shift.") + "\n\n"
     if first != last and not change and (from_day is None or not first <= from_day <= last):
         # Back early from a trip: which day onward?
         note = lead
         if from_day is not None:
-            note = (NOTE_PASSED if from_day < today else f"You are only marked off until {_nice(last)}.") + "\n"
+            note = (T_dyn(NOTE_PASSED) if from_day < today
+                    else T("You are only marked off until {day}.", day=_nice(last))) + "\n"
         reset_answers(u)
         u["step"] = "early"
         u["_early"] = ref
-        tomorrow = today + datetime.timedelta(days=1)
-        rows = []
-        if first == today:
-            rows.append([(f"Today · {_nice(today)}", f"early:{today.isoformat()}")])
-        if first <= tomorrow <= last:
-            rows.append([(f"Tomorrow · {_nice(tomorrow)}", f"early:{tomorrow.isoformat()}")])
-        rows += [[("📅 Another day", "early:cal")], [("All of it", "early:all")], [("🏠 Menu", "latest:menu:")]]
-        send_message(chat_id, f"{note}Your absence: <b>{_nice_range(first, last)}</b>.\n"
-                              "From which day can you come?", kb(rows))
+        send_message(chat_id, *_early_screen(first, last, note))
         return
     keep_until = None
     if from_day is not None and not change and from_day > first:
@@ -3106,14 +3485,28 @@ def start_back_in_from(chat_id, u: dict, ref: str, change: bool = False, fallbac
     ask_confirm(chat_id, u)
 
 
+def _early_screen(first, last, note: str = ""):
+    """(text, buttons) of "From which day can you come?" for an absence of
+    several days (first = its first day that is not over)."""
+    today = _today()
+    tomorrow = today + datetime.timedelta(days=1)
+    rows = []
+    if first == today:
+        rows.append([(T("Today · {day}", day=_nice(today, True)), f"early:{today.isoformat()}")])
+    if first <= tomorrow <= last:
+        rows.append([(T("Tomorrow · {day}", day=_nice(tomorrow, True)), f"early:{tomorrow.isoformat()}")])
+    rows += [[(T("📅 Another day"), "early:cal")], [(T("All of it"), "early:all")], [(T("🏠 Menu"), "latest:menu:")]]
+    return note + T("Your absence: <b>{dates}</b>.\nFrom which day can you come?", dates=_nice_range(first, last)), kb(rows)
+
+
 def submit_mode_a(chat_id, u):
     link = build_prefill_url(u, new_request(chat_id, u))
     send_message(
         chat_id,
-        "Almost done -- one last step! Tap the link below, glance over the "
-        "pre-filled form, and hit <b>Submit</b> in the form. It's not sent "
-        "until you do.\n\n"
-        f'<a href="{link}">Open the pre-filled form</a>',
+        T("Almost done -- one last step! Tap the link below, glance over the "
+          "pre-filled form, and hit <b>Submit</b> in the form. It's not sent "
+          "until you do.\n\n"
+          '<a href="{link}">Open the pre-filled form</a>', link=link),
     )
 
 
@@ -3121,8 +3514,8 @@ def submit_mode_b(chat_id, u):
     if not FLOW_B_ENDPOINT:
         send_message(
             chat_id,
-            "Direct-submit mode isn't turned on yet -- switching you back to "
-            "the prefilled-link mode for this one.",
+            T("Direct-submit mode isn't turned on yet -- switching you back to "
+              "the prefilled-link mode for this one."),
         )
         u["mode"] = "A"
         submit_mode_a(chat_id, u)
@@ -3150,13 +3543,13 @@ def submit_mode_b(chat_id, u):
     try:
         with urllib.request.urlopen(req, timeout=20) as resp:
             resp.read()
-        send_message(chat_id, "✅ Submitted directly -- you're all set.")
+        send_message(chat_id, T("✅ Submitted directly -- you're all set."))
     except Exception as exc:  # noqa: BLE001
         logger.error("Mode B submit failed: %s", exc)
         send_message(
             chat_id,
-            "That didn't go through. Sending you the prefilled link instead so "
-            "nothing gets lost:",
+            T("That didn't go through. Sending you the prefilled link instead so "
+              "nothing gets lost:"),
         )
         submit_mode_a(chat_id, u)
 
@@ -3175,11 +3568,11 @@ def submit_mode_b(chat_id, u):
 #   - a button whose answers are no longer there gets one plain sentence and
 #     the menu, and never leaves a blank request behind.
 
-NOTE_STALE = "That button is from an earlier step."
-NOTE_PASSED = "That day has passed."
-NOTE_NEWEST = "Please use the newest message."
-TAP_BUTTONS = "Please <b>tap one of the buttons</b> above."
-TAP_CALENDAR = "Please <b>tap a date</b> on the calendar above."
+NOTE_STALE = N("That button is from an earlier step.")
+NOTE_PASSED = N("That day has passed.")
+NOTE_NEWEST = N("Please use the newest message.")
+TAP_BUTTONS = N("Please <b>tap one of the buttons</b> above.")
+TAP_CALENDAR = N("Please <b>tap a date</b> on the calendar above.")
 _CAL_STEPS = ("single_day", "first_day", "last_day")
 _ABSENCE_STEPS = _CAL_STEPS + ("days", "sickday", "sickpart", "part_of_day", "time_text", "reason",
                                "confirm", "mine", "cancel_pick", "range", "early", "early_day", "td")
@@ -3188,13 +3581,13 @@ _ABSENCE_KINDS = ("entry", "sickday", "sickpart", "reasonquick", "days", "cal", 
 _MONTH_WORDS = {name[:3].lower(): i + 1 for i, name in enumerate(_MONTH_NAMES)}
 MAX_REASON = 300
 FAR_AHEAD = datetime.timedelta(days=183)  # a typed date further away than this is asked back
-REASON_AGAIN = "Type the reason in a few words, or tap Skip."
+REASON_AGAIN = N("Type the reason in a few words, or tap Skip.")
 _REASON_MENU_WORDS = ("menu", "cancel", "back", "stop")
 _REASON_NOT_WORDS = ("ok", "okay", "yes", "y", "?", "help", "hi", "hello")
 
 
 def _menu_kb():
-    return kb([[("🏠 Menu", "latest:menu:")]])
+    return kb([[(T("🏠 Menu"), "latest:menu:")]])
 
 
 def _menu_with_note(chat_id, u: dict, note: str) -> None:
@@ -3223,19 +3616,6 @@ def _half_changed(u: dict) -> list:
             continue
         out.append(old)
     return out
-
-
-def _menu_absence_extras(u: dict, latest_line: str, rows: list):
-    """Menu lines and buttons owned by the absence flows: a one-off note
-    ("That button is from an earlier step.") and the half-done change warning."""
-    note = u.pop("_menu_note", "")
-    head = f"{note}\n" if note else ""
-    extra, extra_rows = "", []
-    if cancel_enabled():
-        for old in _half_changed(u):
-            extra += f"⚠️ You are also still marked off for {_esc(_rec_when(old, button=True))}.\n"
-            extra_rows.append([(f"↩️ I can come · {_rec_when(old, button=True)}", f"latest:cancel:{old['ref']}")])
-    return head + latest_line + extra, rows + extra_rows
 
 
 def _absence_before_result(reqs: list, rec: dict) -> None:
@@ -3318,7 +3698,9 @@ def _one_day_ok(u: dict) -> bool:
 
 
 def _norm(text) -> str:
-    return " ".join(str(text or "").lower().replace("\u2019", "'").replace("\u2018", "'").split())
+    """Typed text for the parsers: lower case, plain quotes, single spaces;
+    Gujarati digits and the Gujarati words of lang_gu.py as their English."""
+    return " ".join(to_latin(text).lower().replace("\u2019", "'").replace("\u2018", "'").split())
 
 
 def _part_word(t: str, sentence: bool = False) -> "str | None":
@@ -3430,7 +3812,7 @@ def _date_chosen(chat_id, u: dict, step: str, picked, message_id=None, echo: boo
     if step == "single_day":
         a["single_day"] = _fmt_date(picked)
         if message_id:
-            edit_message(chat_id, message_id, f"Day picked: <b>{_nice(picked)}</b>")
+            edit_message(chat_id, message_id, T("Day picked: <b>{day}</b>", day=_nice(picked)))
         after_single_day(chat_id, u)
         return
     if step == "first_day":
@@ -3442,7 +3824,7 @@ def _date_chosen(chat_id, u: dict, step: str, picked, message_id=None, echo: boo
             # Older "Multiple days" button: the last day is asked at once.
             u["step"] = "last_day"
             if message_id:
-                edit_message(chat_id, message_id, f"First day: <b>{_nice(picked)}</b>\nNow tap your last day:",
+                edit_message(chat_id, message_id, T("First day: <b>{day}</b>\nNow tap your last day:", day=_nice(picked)),
                              _cal_kb(picked.year, picked.month, min_date=picked))
             else:
                 ask_last_day(chat_id, u, min_date=picked)
@@ -3450,9 +3832,7 @@ def _date_chosen(chat_id, u: dict, step: str, picked, message_id=None, echo: boo
         # One calendar for everybody: one day, or the first of several?
         u["step"] = "range"
         _next_lead.pop(chat_id, None)  # the line below already says which day
-        text = f"Day picked: <b>{_nice(picked)}</b>\nJust this day, or until a later day?"
-        markup = kb([[(f"Just {_nice(picked)}", "days:just")], [("Until a later day", "days:until")],
-                     [("🏠 Menu", "latest:menu:")]])
+        text, markup = _range_screen(picked)
         if message_id:
             edit_message(chat_id, message_id, text, markup)
         else:
@@ -3465,7 +3845,7 @@ def _date_chosen(chat_id, u: dict, step: str, picked, message_id=None, echo: boo
         _old_calendar(chat_id, u)  # the first day was picked on an earlier day: never build a range from it
         return
     if picked < start:
-        send_message(chat_id, f"The last day must be {_nice(start)} or later.", _menu_kb())
+        send_message(chat_id, T("The last day must be {day} or later.", day=_nice(start)), _menu_kb())
         return
     u.pop("_range_start", None)
     if picked == start:
@@ -3474,15 +3854,22 @@ def _date_chosen(chat_id, u: dict, step: str, picked, message_id=None, echo: boo
         a["single_day"] = _fmt_date(picked)
         a.pop("first_day", None)
         if message_id:
-            edit_message(chat_id, message_id, f"Day picked: <b>{_nice(picked)}</b>")
+            edit_message(chat_id, message_id, T("Day picked: <b>{day}</b>", day=_nice(picked)))
         after_single_day(chat_id, u)
         return
     a["one_or_multiple"] = "Multiple days"
     a["last_day"] = _fmt_date(picked)
     a["part_of_day"] = ""
     if message_id:
-        edit_message(chat_id, message_id, f"Days picked: <b>{_nice_range(start, picked)}</b>")
+        edit_message(chat_id, message_id, T("Days picked: <b>{dates}</b>", dates=_nice_range(start, picked)))
     after_dates(chat_id, u)
+
+
+def _range_screen(picked):
+    """(text, buttons) of "Just this day, or until a later day?"."""
+    return (T("Day picked: <b>{day}</b>\nJust this day, or until a later day?", day=_nice(picked)),
+            kb([[(T("Just {day}", day=_nice(picked, True)), "days:just")], [(T("Until a later day"), "days:until")],
+                [(T("🏠 Menu"), "latest:menu:")]]))
 
 
 def ask_cancel_pick(chat_id, u: dict, start: int = 0) -> None:
@@ -3490,21 +3877,26 @@ def ask_cancel_pick(chat_id, u: dict, start: int = 0) -> None:
     buttons (the bot already knows the dates, so no calendar)."""
     recs = [r for r in active_shifts(u) if _waiting_back(u, r) is None]
     if not recs:
-        send_message(chat_id, "You have no absences to cancel.", _menu_kb())
+        send_message(chat_id, T("You have no absences to cancel."), _menu_kb())
         return
     if len(recs) == 1:
         start_back_in_from(chat_id, u, recs[0]["ref"])
         return
     u["step"] = "cancel_pick"
+    send_message(chat_id, *_cancel_pick_screen(recs, start))
+
+
+def _cancel_pick_screen(recs: list, start: int = 0):
+    """(text, buttons) of "Which day can you come after all?"."""
     start = start if 0 <= start < len(recs) else 0
-    rows = [[(f"↩️ I can come · {_rec_when(r, button=True)}", f"latest:cancel:{r['ref']}")]
+    rows = [[(T("↩️ I can come · {when}", when=_rec_when(r, button=True)), f"latest:cancel:{r['ref']}")]
             for r in recs[start:start + MY_ABSENCES_MAX]]
     left = len(recs) - start - MY_ABSENCES_MAX
     if left > 0:
-        rows.append([(SHOW_MORE, f"latest:more:{start + MY_ABSENCES_MAX}")])
-    rows.append([("🏠 Menu", "latest:menu:")])
-    more = f"\n…and {left} more: tap {SHOW_MORE}" if left > 0 else ""
-    send_message(chat_id, "Which day can you come after all?" + more, kb(rows))
+        rows.append([(T_dyn(SHOW_MORE), f"latest:more:{start + MY_ABSENCES_MAX}")])
+    rows.append([(T("🏠 Menu"), "latest:menu:")])
+    more = "\n" + T("…and {count} more: tap {button}", count=left, button=T_dyn(SHOW_MORE)) if left > 0 else ""
+    return T("Which day can you come after all?") + more, kb(rows)
 
 
 def _absence_typed(chat_id, u: dict, text: str, step) -> bool:
@@ -3554,7 +3946,7 @@ def _absence_typed(chat_id, u: dict, text: str, step) -> bool:
         elif words <= 5 and re.search(r"\b(multiple|many|several|few|more)\b|\b[2-9] days\b", t):
             _days_chosen(chat_id, u, "multi")
         else:
-            send_message(chat_id, TAP_BUTTONS, _menu_kb())
+            send_message(chat_id, T_dyn(TAP_BUTTONS), _menu_kb())
     elif step == "sickday":
         td = u.get("_td") if (u.get("_td") or {}).get("step") == step else None
         word = _just_day(t)
@@ -3569,11 +3961,11 @@ def _absence_typed(chat_id, u: dict, text: str, step) -> bool:
                 u["answers"] = {}
                 ask_absence_start(chat_id)
             elif got is not None or _other_day(t) or re.search(r"\b(today|tomorrow|tmrw|not|day|date)\b|\d", t):
-                send_message(chat_id, WHEN_TAP, _menu_kb())
+                send_message(chat_id, T_dyn(WHEN_TAP), _menu_kb())
             else:
-                send_message(chat_id, TAP_BUTTONS, _menu_kb())
+                send_message(chat_id, T_dyn(TAP_BUTTONS), _menu_kb())
         elif got["kind"] == "past":
-            send_message(chat_id, f"{NOTE_PASSED} {WHEN_TAP}", _menu_kb())
+            send_message(chat_id, T_dyn(NOTE_PASSED) + " " + T_dyn(WHEN_TAP), _menu_kb())
         elif got["kind"] == "one" and got.get("plain") and not _FUZZY_DAY_RE.search(t):
             # "tomorrow morning", "today pm": day and half in one go.
             u["answers"] = {"one_or_multiple": "Just one day", "single_day": _fmt_date(got["first"])}
@@ -3592,7 +3984,7 @@ def _absence_typed(chat_id, u: dict, text: str, step) -> bool:
         elif part:
             _part_chosen(chat_id, u, step, part)
         else:
-            send_message(chat_id, TAP_BUTTONS, _menu_kb())
+            send_message(chat_id, T_dyn(TAP_BUTTONS), _menu_kb())
     elif step == "range":
         named = read_dates(text, _range_start(u))
         if (u.get("_td") or {}).get("step") == step and (typed_yes(text) or typed_no(text)):
@@ -3602,7 +3994,7 @@ def _absence_typed(chat_id, u: dict, text: str, step) -> bool:
         elif named is None and words <= 5 and re.search(r"\b(until|till|more|multiple|several|many|later)\b", t):
             _range_choice(chat_id, u, "until")
         elif named is None:
-            send_message(chat_id, TAP_BUTTONS, _menu_kb())
+            send_message(chat_id, T_dyn(TAP_BUTTONS), _menu_kb())
         else:
             _typed_date(chat_id, u, step, text)
     elif step in _CAL_STEPS:
@@ -3619,13 +4011,15 @@ def _absence_typed(chat_id, u: dict, text: str, step) -> bool:
     elif step == "reason":
         reason = text.strip()[:MAX_REASON]
         word = t.strip(" .!")
+        skip = word in ("skip", "no", "none", "nothing", "no reason", "n/a", "na") or i18n.yes_no(text) == "no"
         if word in _REASON_MENU_WORDS:
-            _menu_with_note(chat_id, u, "Nothing was sent.")
-        elif word in _REASON_NOT_WORDS or sum(1 for ch in t if ch.isalpha()) < 2:
+            _menu_with_note(chat_id, u, T("Nothing was sent."))
+        elif not (skip and i18n.yes_no(text) == "no") and (
+                word in _REASON_NOT_WORDS or i18n.yes_no(text) == "yes" or sum(1 for ch in t if ch.isalpha()) < 2):
             # "ok", "?", "x": not a reason, and never sent to the form as one.
-            send_message(chat_id, REASON_AGAIN, kb([[("Skip", "reason:skip")], [("🏠 Menu", "latest:menu:")]]))
+            send_message(chat_id, T_dyn(REASON_AGAIN), kb([[(T("Skip"), "reason:skip")], [(T("🏠 Menu"), "latest:menu:")]]))
         else:
-            a["reason"] = "" if word in ("skip", "no", "none", "nothing", "no reason", "n/a", "na") else reason
+            a["reason"] = "" if skip else reason
             u["step"] = "confirm"
             ask_confirm(chat_id, u)
     elif step == "cancel_pick":
@@ -3636,18 +4030,20 @@ def _absence_typed(chat_id, u: dict, text: str, step) -> bool:
         if day and len(hits) == 1:
             start_back_in_from(chat_id, u, hits[0]["ref"])
         else:
-            send_message(chat_id, TAP_BUTTONS, _menu_kb())
+            send_message(chat_id, T_dyn(TAP_BUTTONS), _menu_kb())
     else:  # the last-step screen is up
         word = t.strip(" .!")
         last = next((r for r in u.get("requests") or [] if r.get("ref") == u.get("_last_ref")), None)
         if word in _REASON_MENU_WORDS + ("no", "wrong", "wrong date", "change", "start over"):
             _back_to_menu(chat_id, u)  # the menu's first line says what is not sent yet
         else:
-            rows = [[{"text": _FORM_BTN, "url": last["form_url"]}]] if last and last.get("form_url") else []
-            where = "below" if rows else "above"
-            send_message(chat_id, f"⚠️ <b>Not sent yet.</b> Tap 👉 {where}, then press <b>Submit</b> on the form.\n"
-                                  "Already pressed Submit? Then you're done. I'll message you here in a minute.",
-                         kb(rows + [[("🏠 Menu", "latest:menu:")]]))
+            rows = [[{"text": T_dyn(_FORM_BTN), "url": last["form_url"]}]] if last and last.get("form_url") else []
+            send_message(chat_id,
+                         T("⚠️ <b>Not sent yet.</b> Tap 👉 below, then press <b>Submit</b> on the form.\n"
+                           "Already pressed Submit? Then you're done. I'll message you here in a minute.") if rows else
+                         T("⚠️ <b>Not sent yet.</b> Tap 👉 above, then press <b>Submit</b> on the form.\n"
+                           "Already pressed Submit? Then you're done. I'll message you here in a minute."),
+                         kb(rows + [[(T("🏠 Menu"), "latest:menu:")]]))
     return True
 
 
@@ -3666,9 +4062,9 @@ def _typed_early(chat_id, u: dict, step, text: str) -> None:
         first, _last = _rec_dates(rec or {})
         start_back_in_from(chat_id, u, ref, from_day=max(first, _today()) if first else None)
     elif got is None or got["kind"] in ("unclear", "range"):
-        send_message(chat_id, DATE_NOT_UNDERSTOOD if step == "early_day" else TAP_BUTTONS, _menu_kb())
+        send_message(chat_id, T_dyn(DATE_NOT_UNDERSTOOD) if step == "early_day" else T_dyn(TAP_BUTTONS), _menu_kb())
     elif got["kind"] == "past":
-        send_message(chat_id, NOTE_PASSED + " " + TAP_BUTTONS, _menu_kb())
+        send_message(chat_id, T_dyn(NOTE_PASSED) + " " + T_dyn(TAP_BUTTONS), _menu_kb())
     elif got["kind"] == "one" and got.get("plain") and _just_day(t):
         start_back_in_from(chat_id, u, ref, from_day=got["first"])
     else:
@@ -3693,11 +4089,15 @@ def _range_choice(chat_id, u: dict, value: str, message_id=None) -> None:
     u["step"] = "last_day"
     u["cal_year"], u["cal_month"] = start.year, start.month
     if message_id:
-        edit_message(chat_id, message_id, f"First day: <b>{_nice(start)}</b>\nNow tap the <b>last</b> day:",
+        edit_message(chat_id, message_id, _last_day_text(start),
                      _cal_kb(start.year, start.month, min_date=start))
         u["_cal"] = message_id  # that message is the calendar of this question now
     else:
         ask_last_day(chat_id, u, min_date=start)
+
+
+def _last_day_text(start) -> str:
+    return T("First day: <b>{day}</b>\nNow tap the <b>last</b> day:", day=_nice(start))
 
 
 def _days_chosen(chat_id, u: dict, value: str) -> None:
@@ -3725,7 +4125,7 @@ def _absence_callback(chat_id, u: dict, kind: str, value: str, message_id=None) 
         return _absence_button(chat_id, u, kind, value, message_id)
     except (KeyError, ValueError, TypeError):
         logger.exception("Stale or unexpected absence button; back to the menu")
-        _menu_with_note(chat_id, u, NOTE_STALE)
+        _menu_with_note(chat_id, u, T_dyn(NOTE_STALE))
         return True
 
 
@@ -3736,7 +4136,7 @@ def _absence_button(chat_id, u: dict, kind: str, value: str, message_id) -> bool
         a = u["answers"] = {}
 
     def stale():
-        _menu_with_note(chat_id, u, NOTE_STALE)
+        _menu_with_note(chat_id, u, T_dyn(NOTE_STALE))
         return True
 
     if kind == "entry":  # "I can come after all" in the menu
@@ -3778,7 +4178,7 @@ def _absence_button(chat_id, u: dict, kind: str, value: str, message_id) -> bool
         if value == "cal":
             u["step"] = "early_day"
             u["cal_year"], u["cal_month"] = first.year, first.month
-            send_message(chat_id, "Tap the first day you <b>can come</b>:", _cal_kb(first.year, first.month, min_date=first))
+            send_message(chat_id, T("Tap the first day you <b>can come</b>:"), _cal_kb(first.year, first.month, min_date=first))
         else:
             start_back_in_from(chat_id, u, ref, from_day=first if value == "all" else datetime.date.fromisoformat(value))
         return True
@@ -3790,7 +4190,8 @@ def _absence_button(chat_id, u: dict, kind: str, value: str, message_id) -> bool
             return stale()
         rec["gone"] = True
         rec.pop("form_url", None)
-        _menu_with_note(chat_id, u, f"OK. I won't remind you about {_esc(_rec_when(rec, button=True))} again.")
+        # final review: say what is true now (nothing was sent, nothing changed), not what the bot will do
+        _menu_with_note(chat_id, u, T("OK. Nothing was sent and nothing has changed for {when}.", when=_esc(_rec_when(rec, button=True))))
         return True
 
     if kind == "sickpart":
@@ -3853,21 +4254,21 @@ def _absence_button(chat_id, u: dict, kind: str, value: str, message_id) -> bool
         swap = SWAP_ENABLED and step in ("swap_give_day", "swap_want_day")
         if (sub == "nav" and not re.fullmatch(r"\d{4}-\d{1,2}", val)) or (
                 sub in ("pick", "past") and not re.fullmatch(r"\d{4}-\d{2}-\d{2}", val)):
-            _menu_with_note(chat_id, u, NOTE_STALE)  # not a button this bot ever made
+            _menu_with_note(chat_id, u, T_dyn(NOTE_STALE))  # not a button this bot ever made
             return True
         if sub == "nav":
             y_str, m_str = val.split("-")
             year, month = int(y_str), int(m_str)
             if not 1 <= month <= 12 or (year, month) < (today.year, today.month):
-                send_message(chat_id, f"{_passed_note(u)} Please tap a date on the calendar.", _menu_kb())
+                send_message(chat_id, _passed_note(u) + " " + T("Please tap a date on the calendar."), _menu_kb())
                 return True
             if (year, month) > _cal_limit():
-                send_message(chat_id, "That is too far ahead. Please tap a date on the calendar.", _menu_kb())
+                send_message(chat_id, T("That is too far ahead. Please tap a date on the calendar."), _menu_kb())
                 return True
             if swap:
                 return False
             if step not in _CAL_STEPS + ("early_day",):
-                send_message(chat_id, NOTE_NEWEST, _menu_kb())
+                send_message(chat_id, T_dyn(NOTE_NEWEST), _menu_kb())
                 return True
             u["cal_year"], u["cal_month"] = year, month
             min_date = _range_start(u) if step == "last_day" else None
@@ -3882,16 +4283,16 @@ def _absence_button(chat_id, u: dict, kind: str, value: str, message_id) -> bool
         try:
             picked = datetime.date.fromisoformat(val)
         except ValueError:  # e.g. Feb 30
-            _menu_with_note(chat_id, u, NOTE_STALE)
+            _menu_with_note(chat_id, u, T_dyn(NOTE_STALE))
             return True
         if picked < today:
-            send_message(chat_id, f"{_passed_note(u)} Please tap a date on the calendar.", _menu_kb())
+            send_message(chat_id, _passed_note(u) + " " + T("Please tap a date on the calendar."), _menu_kb())
             return True
         if (picked.year, picked.month) > _cal_limit():
-            send_message(chat_id, "That is too far ahead. Please tap a date on the calendar.", _menu_kb())
+            send_message(chat_id, T("That is too far ahead. Please tap a date on the calendar."), _menu_kb())
             return True
         if swap and sub == "past":
-            send_message(chat_id, TAP_CALENDAR, _menu_kb())  # a greyed-out day on an older calendar
+            send_message(chat_id, T_dyn(TAP_CALENDAR), _menu_kb())  # a greyed-out day on an older calendar
             return True
         if swap:
             return False
@@ -3899,17 +4300,17 @@ def _absence_button(chat_id, u: dict, kind: str, value: str, message_id) -> bool
             # Back early: cancel from the tapped day on.
             start_back_in_from(chat_id, u, u["_early"], from_day=picked)
             if message_id and u.get("step") == "confirm":
-                edit_message(chat_id, message_id, f"You can come from: <b>{_nice(picked)}</b>")
+                edit_message(chat_id, message_id, T("You can come from: <b>{day}</b>", day=_nice(picked)))
             return True
         if step not in _CAL_STEPS:
             # A calendar from an earlier step: say so, keep what is in progress.
-            send_message(chat_id, NOTE_NEWEST, _menu_kb())
+            send_message(chat_id, T_dyn(NOTE_NEWEST), _menu_kb())
             return True
         if sub == "past":
             # A greyed-out day that is not in the past: before the first day of the range.
             start = _range_start(u)
-            send_message(chat_id, f"The last day must be {_nice(start)} or later." if step == "last_day" and start
-                         else TAP_CALENDAR, _menu_kb())
+            send_message(chat_id, T("The last day must be {day} or later.", day=_nice(start)) if step == "last_day" and start
+                         else T_dyn(TAP_CALENDAR), _menu_kb())
             return True
         _date_chosen(chat_id, u, step, picked, message_id)
         return True
@@ -3935,13 +4336,13 @@ def _absence_button(chat_id, u: dict, kind: str, value: str, message_id) -> bool
             if step1 is None:
                 return stale()
             step1["no_new"] = True
-            _menu_with_note(chat_id, u, "OK. No new dates.")
+            _menu_with_note(chat_id, u, T("OK. No new dates."))
             return True
         if value != "new":
             return stale()
         if a.get("_step2") and step in _CAL_STEPS + ("days", "part_of_day", "time_text", "reason"):
             # Old "Report the new dates" button mid-way: keep what they chose.
-            send_message(chat_id, "You are already reporting your new dates. " + TAP_BUTTONS, _menu_kb())
+            send_message(chat_id, T("You are already reporting your new dates.") + " " + T_dyn(TAP_BUTTONS), _menu_kb())
             return True
         old_ref = u.get("_cancels") if u.get("_change") and u.get("_cancel") and step == "confirm" else None
         if old_ref:
@@ -3956,7 +4357,7 @@ def _absence_button(chat_id, u: dict, kind: str, value: str, message_id) -> bool
         u["answers"] = {"_step2": True}
         if old_ref:
             u["answers"]["_replaces"] = old_ref
-        ask_absence_start(chat_id, "<b>Step 2 of 2:</b> report your new dates.\n")
+        ask_absence_start(chat_id, T_dyn(_STEP2_OF_2) + "\n")
         return True
 
     if kind == "mine":
@@ -3988,7 +4389,7 @@ def _absence_button(chat_id, u: dict, kind: str, value: str, message_id) -> bool
         # Menu on the last-step screen.
         last = next((r for r in u.get("requests") or [] if r.get("ref") == u.pop("_last_ref", None)), None)
         if step == "confirm" and last is not None and last.get("status") == "opened":
-            _menu_with_note(chat_id, u, "Nothing was sent unless you pressed Submit on the form.")
+            _menu_with_note(chat_id, u, T("Nothing was sent unless you pressed Submit on the form."))
         else:
             _back_to_menu(chat_id, u)
         return True
@@ -4002,13 +4403,14 @@ def _absence_button(chat_id, u: dict, kind: str, value: str, message_id) -> bool
 
 STEP_IDLE = datetime.timedelta(minutes=30)   # an unanswered question is dropped after this
 UNSENT_KEEP = datetime.timedelta(hours=24)   # how long "Not sent yet" / "New dates not reported yet" stay up
-NOTE_IDLE = "That was a while ago. Let's start again."
-NOTE_OLD_CAL = "That calendar is old. Let's start again."
-NOTE_NOT_UNDERSTOOD = "I didn't understand that. Please tap what you need:"
-DATE_HELP = "Tap it on the calendar, or type it like: <b>Dec 26</b>"
-DATE_NOT_UNDERSTOOD = "I didn't understand that date. " + DATE_HELP
-FORGET_BTN = "❌ Forget it"
-REPORT_NEW = "📅 Report the new dates"
+NOTE_IDLE = N("That was a while ago. Let's start again.")
+NOTE_OLD_CAL = N("That calendar is old. Let's start again.")
+NOTE_NOT_UNDERSTOOD = N("I didn't understand that. Please tap what you need:")
+DATE_HELP = N("Tap it on the calendar, or type it like: <b>Dec 26</b>")
+DATE_NOT_UNDERSTOOD = N("I didn't understand that date. Tap it on the calendar, or type it like: <b>Dec 26</b>")
+FORGET_BTN = N("❌ Forget it")
+REPORT_NEW = N("📅 Report the new dates")
+_STEP2_OF_2 = N("<b>Step 2 of 2:</b> report your new dates.")
 MENU_MAX_BUTTONS = 7
 MENU_MAX_LINES = 3
 # Buttons that answer the question on screen (everything else starts something of its own).
@@ -4121,18 +4523,19 @@ def _vol_tap_gate(chat_id, u: dict, cq: dict, message_id) -> bool:
         return False
     if idle and kind in _ANSWER_KINDS and data != "cal:noop":
         answer_callback(cq["id"])
-        _menu_with_note(chat_id, u, NOTE_IDLE)
+        _menu_with_note(chat_id, u, T_dyn(NOTE_IDLE))
         return True
     step = u.get("step")
     if data in _MENU_TAPS or data == "cal:noop" or kind in ("trade", "swdrop", "swcancel", "appr"):
         return False
     if step == "confirm":
         if kind in _ANSWER_KINDS:  # a second tap on a question that is already answered
-            answer_callback(cq["id"], NOTE_NEWEST)
+            answer_callback(cq["id"], T_dyn(NOTE_NEWEST))
             return True
         return False
     if step not in _OPEN_STEPS:
         return False
+    message_id = _lang_twin(u, message_id)  # the same question in the other language is not an "older" message
     known = message_id is not None and message_id in (u.get("_m") or [])
     if kind == "cal":
         other_cal = known and message_id != u.get("_cal")
@@ -4142,11 +4545,11 @@ def _vol_tap_gate(chat_id, u: dict, cq: dict, message_id) -> bool:
             answer_callback(cq["id"])
             _old_calendar(chat_id, u)
             return True
-        answer_callback(cq["id"], NOTE_NEWEST)
+        answer_callback(cq["id"], T_dyn(NOTE_NEWEST))
         return True
     older = known and isinstance(u.get("_q"), int) and isinstance(message_id, int) and message_id < u["_q"]
     if older or (kind in _ANSWER_KINDS and not _tap_fits(u, step, kind, value)):
-        answer_callback(cq["id"], NOTE_NEWEST)
+        answer_callback(cq["id"], T_dyn(NOTE_NEWEST))
         return True
     return False
 
@@ -4156,30 +4559,30 @@ def _old_calendar(chat_id, u: dict) -> None:
     used. One sentence, then the first question of what is in progress."""
     step = u.get("step")
     if str(step or "").startswith("swap_"):
-        send_message(chat_id, NOTE_OLD_CAL)
+        send_message(chat_id, T_dyn(NOTE_OLD_CAL))
         ask_swap_give_day(chat_id, u)
         return
     if step == "early_day" and u.get("_early"):
-        start_back_in_from(chat_id, u, u["_early"], lead=NOTE_OLD_CAL + "\n")
+        start_back_in_from(chat_id, u, u["_early"], lead=T_dyn(NOTE_OLD_CAL) + "\n")
         return
     keep = {k: v for k, v in (u.get("answers") or {}).items() if k.startswith("_")}
     u["answers"] = keep
     for key in ("_range_start", "_td", "_far"):
         u.pop(key, None)
-    ask_absence_start(chat_id, NOTE_OLD_CAL + "\n" + ("<b>Step 2 of 2:</b> report your new dates.\n" if keep.get("_step2") else ""))
+    ask_absence_start(chat_id, T_dyn(NOTE_OLD_CAL) + "\n" + (T_dyn(_STEP2_OF_2) + "\n" if keep.get("_step2") else ""))
 
 
 def _passed_note(u: dict) -> str:
     """Step 2 of 'Change dates': nobody has to report days that are over."""
     if (u.get("answers") or {}).get("_step2"):
-        return "Days that have passed stay as they were."
-    return NOTE_PASSED
+        return T("Days that have passed stay as they were.")
+    return T_dyn(NOTE_PASSED)
 
 
 def _cal_kb(year: int, month: int, min_date=None) -> dict:
     """The calendar with a Menu button under it (absence questions)."""
     markup = build_calendar_kb(year, month, min_date=min_date)
-    markup["inline_keyboard"].append([{"text": "🏠 Menu", "callback_data": "latest:menu:"}])
+    markup["inline_keyboard"].append([{"text": T("🏠 Menu"), "callback_data": "latest:menu:"}])
     return markup
 
 
@@ -4200,20 +4603,22 @@ def _rec_when(rec: dict, button: bool = False) -> str:
     if first is None:
         return rec.get("summary", "")
     if first != last and (button or first.year == last.year):
-        a, b = _nice(first), _nice(last)
-        if first.year == last.year and a.endswith(f", {first.year}"):
-            a = a[:-len(f", {first.year}")]  # the year once, at the end
-        return f"{a} – {b}" if button else f"{a} to {b}"
+        # Two days of the same year: the year (when it is not this year) once, at the end.
+        a = i18n.fmt_day(first, year=first.year != _today().year and first.year != last.year, button=button)
+        b = _nice(last, button)
+        return T("{from_day} – {to_day}", from_day=a, to_day=b) if button else T("{from_day} to {to_day}", from_day=a, to_day=b)
     if first != last:
         return _nice_range(first, last)
-    text = _nice(first)
+    text = _nice(first, button)
+    glue = (lambda day, part: Tb("{day} · {part}", day=day, part=part)) if button else (
+        lambda day, part: T("{day} · {part}", day=day, part=part))
     part = rec.get("part_of_day") or ""
     if part == PART_LABELS["after"] and rec.get("time_text"):
-        text += f" · From {rec['time_text']}"
+        text = glue(text, Tb("From {time}", time=rec['time_text']) if button else T("From {time}", time=rec['time_text']))
     elif part in (PART_LABELS["am"], PART_LABELS["pm"]):
-        text += f" · {_PART_SHORT[part]}"
+        text = glue(text, _part_short(part, button))
     elif part == PART_LABELS["full"] and not button and rec.get("kind") != "back_in":
-        text += " · Whole day"
+        text = glue(text, _part_short(part))
     return text
 
 
@@ -4233,23 +4638,31 @@ def _status_line(u: dict, r: dict) -> str:
     status = r.get("status")
     if r.get("kind") == "back_in":
         if status == "applied":
-            return f"✅ {when}: you're back on the schedule"
-        tail = {"review": "A coordinator is checking", "pending": "Saved until the schedule is ready"}.get(
-            status, "I'll message you here")
-        return f"🟡 {when}: you said you can come. {tail}"
+            return T("✅ {when}: you're back on the schedule", when=when)
+        if status == "review":
+            return T("🟡 {when}: you said you can come. A coordinator is checking", when=when)
+        if status == "pending":
+            return T("🟡 {when}: you said you can come. Saved until the schedule is ready", when=when)
+        return T("🟡 {when}: you said you can come. I'll message you here", when=when)
     back = _waiting_back(u, r)
     if back is not None:
         first, _last = _rec_dates(back)
-        since = f" from {_nice(first)}" if back.get("trims") and first else ""
-        tail = "Saved until the schedule is ready" if back.get("status") == "pending" else "A coordinator is checking"
-        return f"🟡 {when}: you said you can come{since}. {tail}"
+        pending = back.get("status") == "pending"
+        if back.get("trims") and first:
+            if pending:
+                return T("🟡 {when}: you said you can come from {day}. Saved until the schedule is ready",
+                         when=when, day=_nice(first))
+            return T("🟡 {when}: you said you can come from {day}. A coordinator is checking", when=when, day=_nice(first))
+        if pending:
+            return T("🟡 {when}: you said you can come. Saved until the schedule is ready", when=when)
+        return T("🟡 {when}: you said you can come. A coordinator is checking", when=when)
     if status == "applied":
-        return f"✅ {when}: you're marked off"
+        return T("✅ {when}: you're marked off", when=when)
     if status == "review":
-        return f"🟡 {when}: a coordinator is checking"
+        return T("🟡 {when}: a coordinator is checking", when=when)
     if status == "pending":
-        return f"🟡 {when}: saved until the schedule is ready"
-    return f"🟡 {when}: sent. I'll message you here"
+        return T("🟡 {when}: saved until the schedule is ready", when=when)
+    return T("🟡 {when}: sent. I'll message you here", when=when)
 
 
 def _part_of(rec: dict) -> str:
@@ -4311,8 +4724,8 @@ def _already_reported(chat_id, u: dict) -> bool:
 def _off_note(rec: dict) -> str:
     when = _esc(_rec_when(rec))
     if rec.get("status") == "applied":
-        return f"You are already marked off for {when}."
-    return f"You already reported {when}. Nothing more to do."
+        return T("You are already marked off for {when}.", when=when)
+    return T("You already reported {when}. Nothing more to do.", when=when)
 
 
 def cancelled_recently(u: dict, active: list) -> list:
@@ -4365,12 +4778,19 @@ def unsent_forms(u: dict) -> list:
 
 def _unsent_line(r: dict) -> str:
     when = _esc(_rec_when(r))
-    return f"⚠️ <b>Not sent yet:</b> {'you can come ' if r.get('kind') == 'back_in' else ''}{when}"
+    if r.get('kind') == 'back_in':
+        return T("⚠️ <b>Not sent yet:</b> you can come {when}", when=when)
+    return T("⚠️ <b>Not sent yet:</b> {when}", when=when)
 
 
-def _unsent_rows(r: dict, suffix: str = "") -> list:
-    return [[{"text": _FORM_BTN + suffix, "url": r["form_url"]}],
-            [{"text": FORGET_BTN + suffix, "callback_data": f"unsent:no:{r['ref']}"}]]
+def _unsent_rows(r: dict, when: str = "") -> list:
+    """The form button and "Forget it" of a form not sent yet; `when` names
+    the shift on both when there is more than one form on the screen."""
+    if when:
+        return [[{"text": T("👉 Open form and press Submit · {when}", when=when), "url": r["form_url"]}],
+                [{"text": T("❌ Forget it · {when}", when=when), "callback_data": f"unsent:no:{r['ref']}"}]]
+    return [[{"text": T_dyn(_FORM_BTN), "url": r["form_url"]}],
+            [{"text": T_dyn(FORGET_BTN), "callback_data": f"unsent:no:{r['ref']}"}]]
 
 
 def _after_new_request(u: dict, ref) -> None:
@@ -4426,7 +4846,9 @@ def _trim_absence(reqs: list, rec: dict) -> None:
                       part_of_day=PART_LABELS["full"])
     else:
         target["last_day"] = _fmt_date(end)
-    target["summary"] = _form_summary("absence", first, end, target.get("part_of_day", ""), "")
+    with use_lang("en"):
+        target["summary"] = _form_summary("absence", first, end, target.get("part_of_day", ""), "")
+    target["sum"] = _sum_data(first, end, target.get("part_of_day", ""), "")
 
 
 def _set_absence_days(r: dict, first, last, part=None) -> None:
@@ -4440,7 +4862,9 @@ def _set_absence_days(r: dict, first, last, part=None) -> None:
     else:
         r.update(one_or_multiple="Multiple days", single_day="", first_day=_fmt_date(first), last_day=_fmt_date(last),
                  part_of_day="")
-    r["summary"] = _form_summary("absence", first, last, r.get("part_of_day", ""), r.get("time_text", ""))
+    with use_lang("en"):
+        r["summary"] = _form_summary("absence", first, last, r.get("part_of_day", ""), r.get("time_text", ""))
+    r["sum"] = _sum_data(first, last, r.get("part_of_day", ""), r.get("time_text", ""))
 
 
 def _apply_edited_cancel(reqs: list, rec: dict) -> None:
@@ -4465,7 +4889,27 @@ def _apply_edited_cancel(reqs: list, rec: dict) -> None:
             continue
         if c_part != "full":
             if a_first != a_last:
-                continue  # half a day inside a longer absence: left as it is
+                # final review: half a day inside a longer absence. That half comes back; the other half
+                # of that day and every other day stay off, each as a line (and a button) of its own.
+                parts = []
+                if a_first < c_first:
+                    parts.append((a_first, c_first - one, None))
+                parts.append((c_first, c_first, PART_LABELS["pm" if c_part == "am" else "am"]))
+                if a_last > c_first:
+                    parts.append((c_first + one, a_last, None))
+                at = reqs.index(r)
+                owner = _ref_index.get(r.get("ref"))
+                for n, (p_first, p_last, p_part) in enumerate(parts[1:], 1):
+                    piece = {k: v for k, v in r.items() if k not in ("rid", "ref", "form_url", "seen")}
+                    piece["ref"] = _new_ref()
+                    piece["seen"] = list(r.get("seen") or [])
+                    piece["one_or_multiple"] = "Multiple days"  # (so a one-day piece is a whole day unless a part is given)
+                    _set_absence_days(piece, p_first, p_last, p_part)
+                    reqs.insert(at + n, piece)
+                    if owner is not None:
+                        _ref_index[piece["ref"]] = owner
+                _set_absence_days(r, *parts[0])
+                continue
             a_part = _part_of(r)
             if a_part == c_part:
                 r["status"] = "cancelled"
@@ -4546,8 +4990,8 @@ def _menu_parts(u: dict, hello: str, swap_lines: str, swap_rows: list):
     if unsent:
         twin = any(isinstance(b, dict) and b.get("url") for row in swap_rows for b in row)
         lines.append(_unsent_line(unsent[0]))
-        ctx += _unsent_rows(unsent[0], f" · {_rec_when(unsent[0], button=True)}" if twin else "")
-        if note.startswith("Nothing was sent"):
+        ctx += _unsent_rows(unsent[0], _rec_when(unsent[0], button=True) if twin else "")
+        if note in (T("Nothing was sent."), T("Nothing was sent unless you pressed Submit on the form.")):
             note = ""  # the line above says it
     lines += [ln for ln in swap_lines.split("\n") if ln.strip()]
     ctx += swap_rows
@@ -4555,14 +4999,14 @@ def _menu_parts(u: dict, hello: str, swap_lines: str, swap_rows: list):
     if any(x.get("kind") == "absence" for x in unsent):
         waiting = None  # the new dates are the form in the first line
     if waiting is not None:
-        lines.append("⚠️ <b>New dates not reported yet.</b>")
-        ctx += [[(REPORT_NEW, "change:new")], [("❌ No new dates", f"change:none:{waiting['ref']}")]]
+        lines.append(T("⚠️ <b>New dates not reported yet.</b>"))
+        ctx += [[(T_dyn(REPORT_NEW), "change:new")], [(T("❌ No new dates"), f"change:none:{waiting['ref']}")]]
     can_cancel = cancel_enabled()
     for old in _half_changed(u) if can_cancel else []:
         if any(x.get("kind") == "back_in" and old["ref"] in (x.get("cancels"), x.get("trims")) for x in unsent):
             continue  # its cancel form is the "Not sent yet" line above
-        lines.append(f"⚠️ You are also still marked off for {_esc(_rec_when(old, button=True))}.")
-        soft.append([(f"↩️ I can come · {_rec_when(old, button=True)}", f"latest:cancel:{old['ref']}")])
+        lines.append(T("⚠️ You are also still marked off for {when}.", when=_esc(_rec_when(old, button=True))))
+        soft.append([(T("↩️ I can come · {when}", when=_rec_when(old, button=True)), f"latest:cancel:{old['ref']}")])
     latest = latest_absence(u)
     back = latest_back_in(u)
     reqs = u.get("requests") or []
@@ -4573,28 +5017,47 @@ def _menu_parts(u: dict, hello: str, swap_lines: str, swap_rows: list):
             lines.append(_status_line(u, latest))  # e.g. back early from a trip: the days still off
         latest = None
         if waiting is None:
-            soft.append([(f"{LATEST_UNDO} · {_rec_when(back, button=True)}", f"latest:undo:{back['ref']}")])
+            soft.append([(T("🤒 Undo: I can't come · {when}", when=_rec_when(back, button=True)), f"latest:undo:{back['ref']}")])
     tail = []
     if latest is not None:
         lines.append(_status_line(u, latest))
         if can_cancel and _waiting_back(u, latest) is None:
-            soft.append([(f"↩️ I can come · {_rec_when(latest, button=True)}", f"latest:cancel:{latest['ref']}")])
-            tail.append([(LATEST_CHANGE, f"latest:change:{latest['ref']}")])
+            soft.append([(T("↩️ I can come · {when}", when=_rec_when(latest, button=True)), f"latest:cancel:{latest['ref']}")])
+            if not latest.get("swap"):  # (a swap's dates were agreed and approved: it is cancelled, not changed)
+                tail.append([(T_dyn(LATEST_CHANGE), f"latest:change:{latest['ref']}")])
     soft += tail
-    base = [[(MENU_SICK, "entry:sick")], [(MENU_PLANNED, "entry:planned")]]
+    base = [[(T_dyn(MENU_SICK), "entry:sick")], [(T_dyn(MENU_PLANNED), "entry:planned")]]
     if SWAP_ENABLED:
-        base.append([(MENU_SWAP, "entry:swap")])
+        base.append([(T_dyn(MENU_SWAP), "entry:swap")])
     if can_cancel and any(r is not latest and _waiting_back(u, r) is None for r in active_shifts(u)):
         # The general one opens the list of the other absences. Nothing to cancel: no button that leads nowhere.
-        base.append([(MENU_CANCEL, "entry:cancel")])
+        base.append([(T_dyn(MENU_CANCEL), "entry:cancel")])
     if SHOW_MY_ABSENCES:
-        base.append([(MENU_MINE, "mine:list")])
-    base.append([("👤 My details", "profile:show")])
-    for label in (MENU_CANCEL, "👤 My details", MENU_SWAP):
-        if len(ctx) + len(base) > MENU_MAX_BUTTONS:
-            base = [row for row in base if row[0][0] != label]
+        base.append([(T_dyn(MENU_MINE), "mine:list")])
+    base.append([(T("👤 My details"), "profile:show")])
+    # final review: the five core actions (can't come, away later, swap, My
+    # absences, My details) are ALWAYS on the menu. Only the general "I can
+    # come after all" gives way (My absences has one per shift). Context
+    # buttons that do not fit are behind My absences, and the menu says so.
+    if len(ctx) + len(base) > MENU_MAX_BUTTONS:
+        base = [row for row in base if row[0][1] != "entry:cancel"]
+    room = max(0, MENU_MAX_BUTTONS - len(base))
+    kept, cut, i = [], [], 0
+    while i < len(ctx):
+        # a form button and the stop button under it stay together: both on the menu, or both in My absences
+        pair = isinstance(ctx[i][0], dict) and ctx[i][0].get("url") and i + 1 < len(ctx)
+        if not pair and not isinstance(ctx[i][0], dict) and ctx[i][0][1] == "change:new" and i + 1 < len(ctx):
+            pair = True  # "Report the new dates" and "No new dates"
+        group = ctx[i:i + (2 if pair else 1)]
+        i += len(group)
+        if cut or len(kept) + len(group) > room or not SHOW_MY_ABSENCES:
+            cut += group
+        else:
+            kept += group
+    if not SHOW_MY_ABSENCES:
+        kept, cut = ctx[:room], []  # (no My absences to put the rest behind)
     seen, rows = set(), []
-    for row in (ctx + soft)[:max(0, MENU_MAX_BUTTONS - len(base))] + base:
+    for row in (kept + soft)[:room] + base:
         label = row[0]["text"] if isinstance(row[0], dict) else row[0][0]
         if label not in seen:
             seen.add(label)
@@ -4602,17 +5065,23 @@ def _menu_parts(u: dict, hello: str, swap_lines: str, swap_rows: list):
     who = ""
     if u.get("first_name") and u.get("side") in SIDE_LABELS:
         name = html.escape(f"{u['first_name']} {u.get('last_name', '')}".strip(), quote=False)
-        who = f"\n<i>{name} · {SIDE_SHORT[u['side']]}</i>"
-    test = f"\n<i>Test mode: today is treated as {_TEST_TODAY.strftime('%a %b %d, %Y')}.</i>" if _TEST_TODAY else ""
+        who = "\n<i>" + T("{name} · {side}", name=name, side=T_dyn(SIDE_SHORT[u['side']])) + "</i>"
+    test = ""
+    if _TEST_TODAY:  # UAT only
+        test = "\n" + T("<i>Test mode: today is treated as {date}.</i>",
+                        date=_TEST_TODAY.strftime('%a %b %d, %Y') if current_lang() == "en" else _nice_y(_TEST_TODAY))
     block = "\n".join(lines[:MENU_MAX_LINES])
+    if SHOW_MY_ABSENCES and (cut or len(lines) > MENU_MAX_LINES):
+        # (still at most three lines: the last one says where the rest is)
+        block = "\n".join(lines[:MENU_MAX_LINES - 1] + [T("👉 More is waiting in 🗓 My absences.")])
     text = (hello + (note + "\n" if note else "") + (block + "\n\n" if block else "")
-            + "What do you need to do?" + who + test)
+            + T("What do you need to do?") + who + test)
     return text, rows
 
 
 # ---- My absences -----------------------------------------------------------------
 
-def _mine_rows(u: dict, start: int):
+def _mine_rows(u: dict, start: int, twin: bool = False):
     """Lines and buttons of My absences: forms not sent yet, then one row per
     shift with what is true for it now. Returns (lines, rows, start, more)."""
     recs = active_shifts(u)
@@ -4624,19 +5093,19 @@ def _mine_rows(u: dict, start: int):
     unsent = unsent_forms(u) if start == 0 else []
     for r in unsent:
         lines.append(_unsent_line(r))
-        rows += _unsent_rows(r, f" · {_rec_when(r, button=True)}" if len(unsent) > 1 else "")
+        rows += _unsent_rows(r, _rec_when(r, button=True) if len(unsent) > 1 or twin else "")
     for r in recs:
         line = _status_line(u, r)
         if SWAP_ENABLED and r.get("swap"):
-            line += f" · 🔁 swap for {_esc(r['swap'])}"
+            line = T("{line} · 🔁 swap for {shift}", line=line, shift=_esc(_take_words(r.get("swap_take"), r['swap'])))
         lines.append(line)
         if not cancel_enabled():
             continue
         when = _rec_when(r, button=True)
         if _waiting_back(u, r) is not None:
-            rows.append([(f"{LATEST_UNDO} · {when}", f"mine:undo:{r['ref']}")])
+            rows.append([(T("🤒 Undo: I can't come · {when}", when=when), f"mine:undo:{r['ref']}")])
         else:
-            rows.append([(f"↩️ I can come · {when}", f"mine:in:{r['ref']}")])
+            rows.append([(T("↩️ I can come · {when}", when=when), f"mine:in:{r['ref']}")])
     return lines, rows, start, more
 
 
@@ -4816,24 +5285,31 @@ def _ask_typed(chat_id, u: dict, step, got: dict, src: str, text: str = "") -> N
           "last": got["last"].isoformat() if got.get("last") else "", "part": got.get("part") or ""}
     if src == "menu":
         td["sick"] = _has_word(_norm(text), _SICK_WORDS)
-    menu_row = [("🏠 Menu", "latest:menu:")]
     if got["kind"] == "either":
         td["other"] = got["other"].isoformat()
-        u["_td"] = td
-        send_message(chat_id, "Which one?", kb([[(_nice(got["first"]), f"td:a:{n}")], [(_nice(got["other"]), f"td:b:{n}")],
-                                               menu_row]))
-        return
     u["_td"] = td
-    when = _nice_range(got["first"], got["last"]) if got.get("last") else _nice(got["first"])
-    if got.get("part") in ("am", "pm"):
-        when += f" · {_SWAP_PART[got['part']]}"
-    if src == "menu":
-        ask = f"<b>{when}</b>: you can't come. Is that right?"
-    elif src == "early":
-        ask = f"You can come from <b>{when}</b>. Is that right?"
+    send_message(chat_id, *_typed_screen(td))
+
+
+def _typed_screen(td: dict):
+    """(text, buttons) of "Is that right?" / "Which one?" for the typed date
+    kept in u["_td"] (dates only: worded when shown)."""
+    n = td.get("n")
+    first = datetime.date.fromisoformat(td["first"])
+    if td.get("other"):
+        other = datetime.date.fromisoformat(td["other"])
+        return T("Which one?"), kb([[(_nice(first, True), f"td:a:{n}")], [(_nice(other, True), f"td:b:{n}")],
+                                    [(T("🏠 Menu"), "latest:menu:")]])
+    when = _nice_range(first, datetime.date.fromisoformat(td["last"])) if td.get("last") else _nice(first)
+    if td.get("part") in ("am", "pm"):
+        when = T("{day} · {part}", day=when, part=_part_name(td["part"]))
+    if td.get("src") == "menu":
+        ask = T("<b>{when}</b>: you can't come. Is that right?", when=when)
+    elif td.get("src") == "early":
+        ask = T("You can come from <b>{when}</b>. Is that right?", when=when)
     else:
-        ask = f"📅 <b>{when}</b>. Is that right?"
-    send_message(chat_id, ask, kb([[("✅ Yes", f"td:yes:{n}")], [("❌ No", f"td:no:{n}")]]))
+        ask = T("📅 <b>{when}</b>. Is that right?", when=when)
+    return ask, kb([[(T("✅ Yes"), f"td:yes:{n}")], [(T("❌ No"), f"td:no:{n}")]])
 
 
 def _typed_date(chat_id, u: dict, step, text: str) -> None:
@@ -4847,23 +5323,28 @@ def _typed_date(chat_id, u: dict, step, text: str) -> None:
     start = _range_start(u) if step in ("last_day", "range") else None
     got = read_dates(text, start)
     if got is None or got["kind"] == "unclear" or (got["kind"] == "range" and step != "first_day"):
-        send_message(chat_id, DATE_NOT_UNDERSTOOD, _menu_kb())
+        send_message(chat_id, T_dyn(DATE_NOT_UNDERSTOOD), _menu_kb())
     elif got["kind"] == "past":
-        send_message(chat_id, f"{_passed_note(u)} {DATE_HELP}", _menu_kb())
+        send_message(chat_id, _passed_note(u) + " " + T_dyn(DATE_HELP), _menu_kb())
     elif got["kind"] == "either":
         _ask_typed(chat_id, u, step, got, "cal")
     elif start and got["first"] < start:
-        send_message(chat_id, f"The last day must be {_nice(start)} or later.", _menu_kb())
+        send_message(chat_id, T("The last day must be {day} or later.", day=_nice(start)), _menu_kb())
     elif got["kind"] == "one" and step in _CAL_STEPS and got["first"] > _today() + FAR_AHEAD:
         u["_far"] = got["first"].isoformat()
-        send_message(chat_id, f"Did you mean <b>{_nice_y(got['first'])}</b>?",
-                     kb([[("✅ Yes", "far:yes")], [("❌ No", "far:no")]]))
+        send_message(chat_id, *_far_screen(got["first"]))
     elif got["kind"] == "one" and got.get("plain") and _just_day(_norm(text)):
         _date_chosen(chat_id, u, "last_day" if step == "range" else step, got["first"])
     else:
         if step == "range":
             got = {"kind": "range", "first": start, "last": got["first"]} if got["first"] > start else got
         _ask_typed(chat_id, u, step, got, "cal")
+
+
+def _far_screen(day):
+    """(text, buttons) of "Did you mean <date>?" for a typed date far ahead."""
+    return (T("Did you mean <b>{day}</b>?", day=_nice_y(day)),
+            kb([[(T("✅ Yes"), "far:yes")], [(T("❌ No"), "far:no")]]))
 
 
 def _typed_answer(chat_id, u: dict, value: str) -> None:
@@ -4873,12 +5354,12 @@ def _typed_answer(chat_id, u: dict, value: str) -> None:
     first = datetime.date.fromisoformat(td["other"] if value == "b" else td["first"])
     last = datetime.date.fromisoformat(td["last"]) if td.get("last") else None
     if first < _today():
-        _menu_with_note(chat_id, u, NOTE_PASSED)
+        _menu_with_note(chat_id, u, T_dyn(NOTE_PASSED))
         return
     yes = value in ("yes", "a", "b")
     if src == "menu":
         if not yes:
-            _menu_with_note(chat_id, u, "OK. Please tap what you need:")
+            _menu_with_note(chat_id, u, T("OK. Please tap what you need:"))
             return
         reset_answers(u)
         reason = "Sick" if td.get("sick") else ""
@@ -4921,7 +5402,7 @@ def _typed_answer(chat_id, u: dict, value: str) -> None:
         return
     # At a calendar question.
     if not yes:
-        lead = "OK. " + DATE_HELP + "\n"
+        lead = T("OK. Tap it on the calendar, or type it like: <b>Dec 26</b>") + "\n"
         if step == "single_day":
             _next_lead[chat_id] = lead
             ask_single_day(chat_id, u)
@@ -4967,7 +5448,7 @@ def _menu_typed(chat_id, u: dict, text: str) -> bool:
         elif mine:
             ask_cancel_pick(chat_id, u)
         else:
-            _menu_with_note(chat_id, u, NOTE_NOT_UNDERSTOOD)
+            _menu_with_note(chat_id, u, T_dyn(NOTE_NOT_UNDERSTOOD))
         return True
     got = read_dates(text)
     if got is None:
@@ -4981,16 +5462,16 @@ def _menu_typed(chat_id, u: dict, text: str) -> bool:
         elif word in _GREETINGS or not word or text.startswith("/"):
             return False
         else:
-            _menu_with_note(chat_id, u, NOTE_NOT_UNDERSTOOD)
+            _menu_with_note(chat_id, u, T_dyn(NOTE_NOT_UNDERSTOOD))
         return True
     reset_answers(u)  # a stale cancel / change / swap flag must never leak in
     if got["kind"] == "unclear":
         if absent:
-            ask_absence_start(chat_id, "Please tap the day on the calendar.\n")
+            ask_absence_start(chat_id, T("Please tap the day on the calendar.") + "\n")
         else:
-            _menu_with_note(chat_id, u, NOTE_NOT_UNDERSTOOD)
+            _menu_with_note(chat_id, u, T_dyn(NOTE_NOT_UNDERSTOOD))
     elif got["kind"] == "past":
-        _menu_with_note(chat_id, u, NOTE_PASSED)
+        _menu_with_note(chat_id, u, T_dyn(NOTE_PASSED))
     elif (got["kind"] == "one" and got.get("plain") and any(k in t for k in _QUICK_ABSENCE_TRIGGERS)
           and not _FUZZY_DAY_RE.search(rest)):
         # "sick today pm": today / tomorrow cannot be misread, straight on.
@@ -5022,22 +5503,42 @@ def _menu_typed(chat_id, u: dict, text: str) -> bool:
 # The wanted shift goes into the form's Reason ("SWAP: ..." / "TRADE with
 # ..."), which the coordinator email and the log already show.
 
-_SWAP_PART = {"am": "Morning (AM)", "pm": "Afternoon (PM)", "full": "Whole day"}
+_SWAP_PART = {"am": N("Morning (AM)"), "pm": N("Afternoon (PM)"), "full": N("Whole day")}
 _PART_KEY = {PART_LABELS[k]: k for k in ("am", "pm", "full")}
 # An approved swap's form result is matched on its exact date for this long.
 SWAP_MATCH_WINDOW = datetime.timedelta(days=7)
 _YES_WORDS = ("yes", "y", "ok", "okay", "sure", "fine", "haan", "ha", "haa", "👍")
 _NO_WORDS = ("no", "n", "na", "nahi", "👎")
-_MENU_BTN = ("🏠 Menu", "latest:menu:")
-_TRADE_MENU = ("🏠 Menu", "trade:menu")
+_MENU_BTN = (N("🏠 Menu"), "latest:menu:")
+_TRADE_MENU = (N("🏠 Menu"), "trade:menu")
 # Optional allow-list: only these Telegram user ids may answer in the
 # coordinators' group. Empty = anyone in the group (as before).
 SWAP_APPROVERS = {int(x) for x in re.split(r"[,;\s]+", os.environ.get("SWAP_APPROVERS", "")) if x.lstrip("-").isdigit()}
-_FORM_BTN = "👉 Open form and press Submit"
-_LAST_STEP = "Last step: tap the button, then press <b>Submit</b> on the form."
-_STALE_BUTTON = "That button is from an earlier step."
-_STEP1_TEXT = "<b>Step 1 of 3.</b> Which day is the shift you <b>can't do</b>? Tap the date:"
-_STEP2_TEXT = "<b>Step 2 of 3.</b> Which day do you want <b>instead</b>? Tap the date:"
+_FORM_BTN = N("👉 Open form and press Submit")
+_LAST_STEP = N("Last step: tap 👉 below, then press <b>Submit</b> on the form.")
+_STALE_BUTTON = N("That button is from an earlier step.")
+_STEP1_TEXT = N("<b>Step 1 of 3.</b> Which day is the shift you <b>can't do</b>? Tap the date:")
+_STEP2_TEXT = N("<b>Step 2 of 3.</b> Which day do you want <b>instead</b>? Tap the date:")
+# First words of the message that hands a volunteer the form button of a swap (see _swap_deliver).
+LEAD_APPROVED = N("✅ Approved by {name}.")
+LEAD_NOT_SENT = N("⚠️ <b>Not sent yet.</b>")
+LEAD_SAID_YES = N("🤝 {name} said <b>Yes</b>.")
+
+
+def _menu_btn() -> tuple:
+    return (T_dyn(_MENU_BTN[0]), _MENU_BTN[1])
+
+
+def _trade_menu() -> tuple:
+    return (T_dyn(_TRADE_MENU[0]), _TRADE_MENU[1])
+
+
+def _part_name(part, button: bool = False) -> str:
+    """'Morning (AM)' / 'Afternoon (PM)' / 'Whole day' in the current language
+    (button=True: as worded on a button)."""
+    if part not in _SWAP_PART:
+        return str(part or "")
+    return Tb_dyn(_SWAP_PART[part]) if button else T_dyn(_SWAP_PART[part])
 _bot_username_cache = {}
 _unmatched_rids: list = []
 
@@ -5057,9 +5558,31 @@ def _esc(value) -> str:
     return html.escape(str(value or ""), quote=False)
 
 
-def _shift_text(day_text: str, part: str) -> str:
-    """'Sat, Jan 9 · AM' from M/D/YYYY text and am/pm/full."""
-    return f"{_nice(day_text)} · {_SWAP_PART.get(part, part)}"
+def _shift_text(day_text: str, part: str, button: bool = False) -> str:
+    """'Sat, Jan 9 · Morning (AM)' from M/D/YYYY text and am/pm/full, in the
+    current language (button=True: as worded on a button)."""
+    if button:
+        return Tb("{day} · {part}", day=_nice(day_text, True), part=_part_name(part, True))
+    return T("{day} · {part}", day=_nice(day_text), part=_part_name(part))
+
+
+def _take_words(take, fallback: str = "") -> str:
+    """The shift somebody takes in a swap, from data ({"day": M/D/YYYY,
+    "part": am|pm|full, "with": the other volunteer's name or ""}), in the
+    current language: 'Sat, Jan 2 · Afternoon (PM) (swap with Mina Desai)'.
+    `fallback` is the English text older records stored instead."""
+    if isinstance(take, dict) and take.get("day") and take.get("part"):
+        shift = _shift_text(take["day"], take["part"])
+        return T("{shift} (swap with {name})", shift=shift, name=take["with"]) if take.get("with") else shift
+    return str(fallback or "")
+
+
+def _partner_shift_words(rec: dict) -> str:
+    """The other volunteer's shift of a two-person swap (kept on a request
+    record), in the current language."""
+    if rec.get("partner_day") and rec.get("partner_part"):
+        return _shift_text(rec["partner_day"], rec["partner_part"])
+    return str(rec.get("partner_shift") or "")
 
 
 def _full_name(u: dict) -> str:
@@ -5099,7 +5622,8 @@ def _say_then_menu(chat_id, u, text) -> None:
         send_message(chat_id, text)
         _back_to_menu(chat_id, u)
     else:
-        send_message(chat_id, text, kb([[_MENU_BTN]]))
+        # (the question they are in the middle of is kept: say where to go on)
+        send_message(chat_id, text + " " + T_dyn(STALE_NEXT), kb([[_menu_btn()]]))
 
 
 def _busy_elsewhere(u: dict, code=None) -> bool:
@@ -5111,9 +5635,11 @@ def _busy_elsewhere(u: dict, code=None) -> bool:
     return not (step == "trade_answer" and (code is None or u.get("_trade") == code))
 
 
-def _swap_calendar(chat_id, u, text, around=None, top=None):
+def _swap_calendar(chat_id, u, text, around=None, top=None, keep_month=False):
     today = _today()
     day = around if around and around > today else today
+    if keep_month and u.get("cal_year") and u.get("cal_month"):
+        day = datetime.date(u["cal_year"], u["cal_month"], 1)  # shown again: the month they were looking at
     u["cal_year"], u["cal_month"] = day.year, day.month
     markup = build_calendar_kb(day.year, day.month)
     if top:
@@ -5122,9 +5648,9 @@ def _swap_calendar(chat_id, u, text, around=None, top=None):
 
 
 def _part_rows(prefix: str, whole: bool = True):
-    rows = [[(PART_BUTTONS["am"], f"{prefix}:am"), (PART_BUTTONS["pm"], f"{prefix}:pm")]]
+    rows = [[(T_dyn(PART_BUTTONS["am"]), f"{prefix}:am"), (T_dyn(PART_BUTTONS["pm"]), f"{prefix}:pm")]]
     if whole:
-        rows.append([("Whole day", f"{prefix}:full")])
+        rows.append([(T("Whole day"), f"{prefix}:full")])
     return rows
 
 
@@ -5132,25 +5658,26 @@ def ask_swap_give_day(chat_id, u):
     reset_answers(u)
     u["_swap"] = {}
     u["step"] = "swap_give_day"
-    _swap_calendar(chat_id, u, _STEP1_TEXT)
+    _swap_calendar(chat_id, u, T_dyn(_STEP1_TEXT))
 
 
 def _ask_swap_give_part(chat_id, u):
     day = u["_swap"]["give_day"]
-    send_message(chat_id, f"Is your shift on {_nice(day)} in the <b>morning (AM)</b> or the <b>afternoon (PM)</b>?",
+    send_message(chat_id, T("Is your shift on {day} in the <b>morning (AM)</b> or the <b>afternoon (PM)</b>?", day=_nice(day)),
                  kb(_part_rows("swgive")))
 
 
 def _ask_swap_want_part(chat_id, u):
     day = u["_swap"]["want_day"]
-    send_message(chat_id, f"On {_nice(day)}, do you want the <b>morning (AM)</b> or the <b>afternoon (PM)</b>?",
+    send_message(chat_id, T("On {day}, do you want the <b>morning (AM)</b> or the <b>afternoon (PM)</b>?", day=_nice(day)),
                  kb(_part_rows("swwant")))
 
 
 def swap_day_picked(chat_id, u, step, picked, message_id):
     if picked < _today():
-        # An old calendar: the swap in progress is kept.
-        send_message(chat_id, "That day has passed. Please tap another date.", kb([[_MENU_BTN]]))
+        # (never reached from a tap: _absence_button answers a day that is over first. Kept as a guard,
+        #  with the same words.)
+        send_message(chat_id, _passed_note(u) + " " + T("Please tap a date on the calendar."), _menu_kb())
         return
     day = _fmt_date(picked)
     sw = u.get("_swap")
@@ -5159,7 +5686,7 @@ def swap_day_picked(chat_id, u, step, picked, message_id):
         sw["give_day"] = day
         u["step"] = "swap_give_part"
         if message_id:
-            edit_message(chat_id, message_id, f"Shift I can't do: <b>{_nice(picked)}</b>")
+            edit_message(chat_id, message_id, T("Shift I can't do: <b>{day}</b>", day=_nice(picked)))
         _ask_swap_give_part(chat_id, u)
         return
     if step == "swap_want_day":
@@ -5167,12 +5694,12 @@ def swap_day_picked(chat_id, u, step, picked, message_id):
             _back_to_menu(chat_id, u)
             return
         if day == sw["give_day"] and sw["give_part"] == "full":
-            send_message(chat_id, "That's the same day you can't do. Please pick a different day.")
+            send_message(chat_id, T("That's the same day you can't do. Please pick a different day."))
             ask_swap_want_day(chat_id, u)
             return
         sw["want_day"] = day
         if message_id:
-            edit_message(chat_id, message_id, f"Day I want instead: <b>{_nice(picked)}</b>")
+            edit_message(chat_id, message_id, T("Day I want instead: <b>{day}</b>", day=_nice(picked)))
         if day == sw["give_day"]:
             # Same day: it can only be the other half, so don't ask.
             sw["want_part"] = "pm" if sw["give_part"] == "am" else "am"
@@ -5184,14 +5711,14 @@ def swap_day_picked(chat_id, u, step, picked, message_id):
     _back_to_menu(chat_id, u)
 
 
-def ask_swap_want_day(chat_id, u):
+def ask_swap_want_day(chat_id, u, keep_month=False):
     sw = u["_swap"]
     u["step"] = "swap_want_day"
     top = None
     if sw["give_part"] in ("am", "pm"):
-        other = _SWAP_PART["pm" if sw["give_part"] == "am" else "am"]
-        top = (f"Same day, {other} instead", "swwant:same")
-    _swap_calendar(chat_id, u, _STEP2_TEXT, around=_parse_mdy(sw["give_day"]), top=top)
+        other = _part_name("pm" if sw["give_part"] == "am" else "am", True)
+        top = (T("Same day, {part} instead", part=other), "swwant:same")
+    _swap_calendar(chat_id, u, T_dyn(_STEP2_TEXT), around=_parse_mdy(sw["give_day"]), top=top, keep_month=keep_month)
 
 
 def _swap_ready(sw: dict) -> bool:
@@ -5206,26 +5733,27 @@ def ask_swap_how(chat_id, u):
     u["step"] = "swap_how"
     send_message(
         chat_id,
-        "<b>Step 3 of 3.</b>\n"
-        f"🔴 You give up: <b>{_shift_text(sw['give_day'], sw['give_part'])}</b>\n"
-        f"🟢 You take: <b>{_shift_text(sw['want_day'], sw['want_part'])}</b>\n\n"
-        "Is another volunteer swapping shifts with you?",
-        kb([[("👥 Yes, I'm swapping with someone", "swhow:person")],
-            [("🙋 No, it's just me", "swhow:solo")],
-            [("✏️ Change my choices", "entry:swap")]]),
+        T("<b>Step 3 of 3.</b>\n"
+          "🔴 You give up: <b>{give}</b>\n"
+          "🟢 You take: <b>{take}</b>\n\n"
+          "Is another volunteer swapping shifts with you?",
+          give=_shift_text(sw['give_day'], sw['give_part']), take=_shift_text(sw['want_day'], sw['want_part'])),
+        kb([[(T("👥 Yes, I'm swapping with someone"), "swhow:person")],
+            [(T("🙋 No, it's just me"), "swhow:solo")],
+            [(T("✏️ Change my choices"), "entry:swap")]]),
     )
 
 
-def _swap_reask(chat_id, u) -> bool:
+def _swap_reask(chat_id, u, keep_month=False) -> bool:
     """Show the current question of the swap in progress again."""
     sw = u.get("_swap") or {}
     step = u.get("step")
     if step == "swap_give_day":
-        _swap_calendar(chat_id, u, _STEP1_TEXT)
+        _swap_calendar(chat_id, u, T_dyn(_STEP1_TEXT), keep_month=keep_month)
     elif step == "swap_give_part" and sw.get("give_day"):
         _ask_swap_give_part(chat_id, u)
     elif step == "swap_want_day" and sw.get("give_day") and sw.get("give_part") in _SWAP_PART:
-        ask_swap_want_day(chat_id, u)
+        ask_swap_want_day(chat_id, u, keep_month=keep_month)
     elif step == "swap_want_part" and sw.get("want_day"):
         _ask_swap_want_part(chat_id, u)
     elif step == "swap_how" and _swap_ready(sw):
@@ -5239,11 +5767,11 @@ def _swap_stale(chat_id, u) -> None:
     """A swap button from an earlier attempt: the swap in progress (if any)
     is kept and its current question is shown again."""
     if str(u.get("step") or "").startswith("swap_"):
-        send_message(chat_id, _STALE_BUTTON)
+        send_message(chat_id, T_dyn(_STALE_BUTTON))
         if not _swap_reask(chat_id, u):
             _back_to_menu(chat_id, u)
         return
-    _say_then_menu(chat_id, u, _STALE_BUTTON)
+    _say_then_menu(chat_id, u, T_dyn(_STALE_BUTTON))
 
 
 def swap_typed(chat_id, u, text) -> None:
@@ -5257,19 +5785,19 @@ def swap_typed(chat_id, u, text) -> None:
         if closed and not (found and found[2].get("status") == "agreed"):
             # The link is gone (cancelled, expired ...): there is nothing to answer.
             reset_answers(u)
-            send_message(chat_id, closed, kb([[_MENU_BTN]]))
+            send_message(chat_id, closed, kb([[_menu_btn()]]))
             return
-        if code and word in _YES_WORDS:
+        if code and (word in _YES_WORDS or i18n.yes_no(text) == "yes"):
             handle_swap_callback(chat_id, u, "trade", f"yes:{code}")
-        elif code and word in _NO_WORDS:
+        elif code and (word in _NO_WORDS or i18n.yes_no(text) == "no"):
             handle_swap_callback(chat_id, u, "trade", f"no:{code}")
         else:
-            send_message(chat_id, "Please tap ✅ Yes or ❌ No above.", kb([[_MENU_BTN]]))
+            send_message(chat_id, T("Please tap ✅ Yes or ❌ No above."), kb([[_menu_btn()]]))
         return
     if step in ("swap_give_day", "swap_want_day"):
-        send_message(chat_id, "Please <b>tap a date</b> on the calendar above.", kb([[_MENU_BTN]]))
+        send_message(chat_id, T_dyn(TAP_CALENDAR), kb([[_menu_btn()]]))
         return
-    send_message(chat_id, "Please tap one of the buttons above.", kb([[_MENU_BTN]]))
+    send_message(chat_id, T("Please tap one of the buttons above."), kb([[_menu_btn()]]))
 
 
 def approval_chat(u: dict):
@@ -5331,8 +5859,8 @@ def _reshow_offer(chat_id, u, closed_code=None) -> None:
 
 def _swap_dup_screen(chat_id, hit) -> None:
     cancel_cb, shift = hit
-    send_message(chat_id, f"You already have a swap for {shift}.",
-                 kb([[(SWAP_CANCEL, f"swstop:{cancel_cb}")], [_MENU_BTN]]))
+    send_message(chat_id, T("You already have a swap for {shift}.", shift=shift),
+                 kb([[(T_dyn(SWAP_CANCEL), f"swstop:{cancel_cb}")], [_menu_btn()]]))
 
 
 def _post_to_group(group, text, markup):
@@ -5368,6 +5896,8 @@ def _swap_submit(chat_id, u, give_day, give_part, kind, instead, reason, partner
             aid = secrets.token_urlsafe(8)[:10].replace("-", "x").replace("_", "y")
             if aid not in _appr_index:
                 break
+    # "instead" and "reason" are English (the coordinators and the form read them). What a
+    # volunteer reads is worded from the days and parts kept next to them (_take_data).
     rec = {"kind": kind, "give_day": give_day, "give_part": give_part, "instead": instead,
            "reason": reason, "status": "pending", "created": _utcnow().isoformat(timespec="seconds"),
            "name": _full_name(u), "side": u.get("side")}
@@ -5425,13 +5955,16 @@ def _swap_view(u: dict, day, part, reason) -> dict:
     return tmp
 
 
-def _swap_form(chat_id, u, day, part, kind, instead, reason, by=None, group=None, extra=None):
+def _swap_form(chat_id, u, day, part, kind, instead, reason, by=None, group=None, extra=None, take=None):
     """Remember the request for the shift given up and build its pre-filled
     form link. The volunteer's conversation (answers, step) is not touched.
+    instead / reason are English; take is the shift taken as data (_take_words).
     Returns (request record or None, url)."""
     u.setdefault("requests", [])
     tmp = _swap_view(u, day, part, reason)
     tmp["_swap"] = {"kind": kind, "instead": instead, "give_day": day, "give_part": part}
+    if isinstance(take, dict):
+        tmp["_swap"]["take"] = take
     if by:
         tmp["_swap"]["by"] = by
     if group:
@@ -5442,19 +5975,20 @@ def _swap_form(chat_id, u, day, part, kind, instead, reason, by=None, group=None
         with _req_lock:
             req = next((r for r in u["requests"] if r.get("ref") == ref), None)
             if req is not None:
-                req.update({"swap_reason": reason, "swap_shift": _shift_text(day, part)})
+                with use_lang("en"):  # compared with the form's answer and shown to the coordinators
+                    req.update({"swap_reason": reason, "swap_shift": _shift_text(day, part)})
                 req.update(extra or {})
     return req, build_prefill_url(tmp, ref)
 
 
-SWAP_CANCEL = "❌ Cancel this swap"
+SWAP_CANCEL = N("❌ Cancel this swap")
 
 
 def _form_markup(url: str, aid=None) -> dict:
-    rows = [[{"text": _FORM_BTN, "url": url}]]
+    rows = [[{"text": T_dyn(_FORM_BTN), "url": url}]]
     if aid:
-        rows.append([{"text": SWAP_CANCEL, "callback_data": f"swstop:swcancel:{aid}"}])
-    rows.append([{"text": _MENU_BTN[0], "callback_data": _MENU_BTN[1]}])
+        rows.append([{"text": T_dyn(SWAP_CANCEL), "callback_data": f"swstop:swcancel:{aid}"}])
+    rows.append([{"text": T_dyn(_MENU_BTN[0]), "callback_data": _MENU_BTN[1]}])
     return {"inline_keyboard": rows}
 
 
@@ -5474,10 +6008,11 @@ def _approved_hit(u: dict, day, part) -> "dict | None":
 
 def _approved_screen(chat_id, u, r) -> None:
     """Asking again for a swap that is already approved: one step is left."""
-    word = "approved" if r.get("swap_group") else "ready"
-    send_message(chat_id, f"This swap is already {word}. One step left:", _form_markup(_unsent_url(u, r), r["swap_aid"]))
+    send_message(chat_id, T("This swap is already approved. One step left:") if r.get("swap_group")
+                 else T("This swap is already ready. One step left:"), _form_markup(_unsent_url(u, r), r["swap_aid"]))
 
 
+@english
 def _group_mark(group, msg_id, text: str, line: str) -> None:
     """Kept for old callers: a closing line for the coordinators' group as a
     new message (the swap's own post is edited by _refresh_post)."""
@@ -5511,22 +6046,27 @@ def cancel_approved_swap(chat_id, u, aid) -> None:
                 if other is not None and not other_sent:
                     other["swap_off"] = True
     if mine is None:
-        _say_then_menu(chat_id, u, "That swap was already sent or cancelled.")
+        _say_then_menu(chat_id, u, T("That swap was already sent or cancelled."))
         return
     name = _esc(_full_name(u))
     # Through the durable queue (flushed below): a restart in the middle sends each message once.
-    _queue_message(chat_id, f"❌ Swap cancelled. Your shift {_esc(_req_shift(mine))} is unchanged.", kb([[_MENU_BTN]]))
-    line = f"❌ {name} cancelled this swap before sending the form."
+    _queue_say(chat_id, _L(N("❌ Swap cancelled. Your shift {shift} is unchanged."), shift=_L_esc(_L_req_shift(mine))),
+               _L_MENU_ROW)
     extra = ""
     if mine.get("partner_chat") is not None and mine.get("partner_chat") in users:
-        p_shift = _esc(mine.get("partner_shift"))
+        p_shift = _esc(mine.get("partner_shift"))  # English: for the coordinators
+        theirs = _L_esc(_L_partner_shift(mine))  # worded in the other volunteer's own language when it is sent
         if other_sent and other.get("status") != "cancelled":
-            rows = [[(LATEST_CANCEL, f"latest:cancel:{other['ref']}")]] if cancel_enabled() else []
-            _queue_message(mine["partner_chat"], f"{line}\nYou are still marked off {p_shift}. "
-                                                 "If you can come, tap ↩️ I can come after all.", kb(rows + [[_MENU_BTN]]))
+            rows = [[[_L(LATEST_CANCEL), f"latest:cancel:{other['ref']}"]]] if cancel_enabled() else []
+            _queue_say(mine["partner_chat"],
+                       _L(N("❌ {name} cancelled this swap before sending the form.\nYou are still marked off {shift}. "
+                            "If you can come, tap ↩️ I can come after all."), name=name, shift=theirs),
+                       rows + _L_MENU_ROW)
             extra = f"⚠️ {_esc(mine.get('partner_name'))} is still marked off {p_shift}."
         else:
-            _queue_message(mine["partner_chat"], f"{line}\nYour shift {p_shift} is unchanged.", kb([[_MENU_BTN]]))
+            _queue_say(mine["partner_chat"],
+                       _L(N("❌ {name} cancelled this swap before sending the form.\nYour shift {shift} is unchanged."),
+                          name=name, shift=theirs), _L_MENU_ROW)
     if appr is None:
         _flush_group_outbox()
         return
@@ -5545,42 +6085,63 @@ def cancel_approved_swap(chat_id, u, aid) -> None:
     _flush_group_outbox()
 
 
+def _take_data(a_chat, rec: dict, key: str) -> "dict | None":
+    """The shift volunteer 'a' / 'b' of a swap takes, as data for _take_words
+    (None for an old record that only has the English text)."""
+    people = _swap_people(a_chat, rec)
+    me = next((p for p in people if p["key"] == key), None)
+    other = next((p for p in people if p["key"] != key), None)
+    if me is None or not (me["take"][0] and me["take"][1]):
+        return None
+    return {"day": me["take"][0], "part": me["take"][1], "with": str(other["name"]) if other else ""}
+
+
 def _swap_deliver(a_chat, a, aid, rec, lead_a, lead_b=None) -> None:
     """The swap may go ahead (a coordinator approved it, or there is no
     coordinators' group): each volunteer gets one message with their own form
-    button. Nobody's conversation is reset."""
+    button, in their own language. Nobody's conversation is reset.
+    lead_a / lead_b: (LEAD_... key, its placeholders) for the first sentence."""
     by = rec.get("by")
     group = rec.get("group") if by else None
     tail = f" Approved by {by} in Telegram." if by else ""
     marker = {"swap_aid": aid, "swap_owner": a_chat}
-    give = _shift_text(rec["give_day"], rec["give_part"])
+    with use_lang("en"):  # kept on the records for the coordinators
+        give = _shift_text(rec["give_day"], rec["give_part"])
+    take_a = _take_data(a_chat, rec, "a")
     req_a, url_a = _swap_form(a_chat, a, rec["give_day"], rec["give_part"], rec["kind"], rec["instead"],
-                              rec["reason"] + tail, by, group, marker)
+                              rec["reason"] + tail, by, group, marker, take=take_a)
     partner = rec.get("partner")
     p_user = users.get(partner["chat"]) if partner else None
-    out = [(a_chat, lead_a, give, rec["instead"], url_a)]
+    out = [(a_chat, lead_a, (rec["give_day"], rec["give_part"]), take_a, rec["instead"], url_a)]
     with _req_lock:
         if req_a is not None:
             rec["ref"] = req_a["ref"]
     if partner and p_user is not None and has_profile(p_user):
-        p_shift = _shift_text(partner["day"], partner["part"])
+        with use_lang("en"):
+            p_shift = _shift_text(partner["day"], partner["part"])
+        take_b = _take_data(a_chat, rec, "b")
         req_b, url_b = _swap_form(partner["chat"], p_user, partner["day"], partner["part"], rec["kind"],
-                                  partner["instead"], partner["reason"] + tail, by, group, marker)
+                                  partner["instead"], partner["reason"] + tail, by, group, marker, take=take_b)
         with _req_lock:
             if req_b is not None:
                 partner["ref"] = req_b["ref"]
                 req_b.update({"partner_chat": a_chat, "partner_name": _full_name(a), "partner_shift": give,
+                              "partner_day": rec["give_day"], "partner_part": rec["give_part"],
                               "partner_ref": (req_a or {}).get("ref", "")})
             if req_a is not None:
                 req_a.update({"partner_chat": partner["chat"], "partner_name": _full_name(p_user),
-                              "partner_shift": p_shift, "partner_ref": (req_b or {}).get("ref", "")})
-        out.append((partner["chat"], lead_b or lead_a, p_shift, partner["instead"], url_b))
+                              "partner_shift": p_shift, "partner_day": partner["day"], "partner_part": partner["part"],
+                              "partner_ref": (req_b or {}).get("ref", "")})
+        out.append((partner["chat"], lead_b or lead_a, (partner["day"], partner["part"]), take_b, partner["instead"], url_b))
     with _req_lock:
         rec["form_msgs"] = []  # filled as each one goes out, so the buttons can be taken away if the tap is undone
         rec.pop("_tap", None)  # from here on the durable queue finishes the job after a restart, not a second tap
-    for c, lead, mine, take, url in out:
-        _queue_message(c, f"{lead} {_LAST_STEP}\n🔴 You give up: {mine}\n🟢 You take: {_esc(take)}",
-                       _form_markup(url, aid), form_aid=aid)
+    for c, (lead_key, lead_kw), mine, take, instead, url in out:
+        # worded for the volunteer it goes to, whoever caused it, when it goes out
+        _queue_say(c, [_L(lead_key, **lead_kw), " ", _L(_LAST_STEP), "\n",
+                       _L(N("🔴 You give up: {shift}"), shift=_L_shift(*mine)), "\n",
+                       _L(N("🟢 You take: {shift}"), shift=_L_esc(_L_take(take, instead)))],
+                   {"f": "form", "a": [url, aid]}, form_aid=aid)
     _flush_group_outbox()
 
 
@@ -5611,32 +6172,41 @@ def _swap_menu(chat_id, u: dict):
         part = _PART_KEY[r["part_of_day"]]
         shift = _shift_text(r["single_day"], part)
         # "approved" only when a coordinator really approved it (no group: "ready").
-        word = "approved" if r.get("swap_group") else "ready"
         hit = _swap_appr(r)
-        short = _my_short(hit[0], hit[2], hit[3]) if hit else f"{shift} → {_esc(r.get('swap'))}"
-        found.append((f"⚠️ Swap {word}. <b>Not sent yet</b>: {short}",
-                      [{"text": _FORM_BTN, "url": _unsent_url(u, r)}], f"swcancel:{r['swap_aid']}", shift))
+        short = (_my_short(hit[0], hit[2], hit[3]) if hit
+                 else T("{give} → {take}", give=shift, take=_esc(_take_words(r.get("swap_take"), r.get("swap")))))
+        found.append((T("⚠️ Swap approved. <b>Not sent yet</b>: {swap}", swap=short) if r.get("swap_group")
+                      else T("⚠️ Swap ready. <b>Not sent yet</b>: {swap}", swap=short),
+                      [{"text": T_dyn(_FORM_BTN), "url": _unsent_url(u, r)}], f"swcancel:{r['swap_aid']}",
+                      _shift_text(r["single_day"], part, True)))
     for aid, rec in pending_swaps(u):
-        found.append((f"🟡 Swap waiting for a coordinator: {_my_short(chat_id, rec, 'a')}", None, f"swdrop:{aid}",
-                      _shift_text(rec["give_day"], rec["give_part"])))
+        found.append((T("🟡 Swap waiting for a coordinator: {swap}", swap=_my_short(chat_id, rec, 'a')), None, f"swdrop:{aid}",
+                      _shift_text(rec["give_day"], rec["give_part"], True)))
     for code, t in (u.get("trades") or {}).items():
         if not _trade_open(t):
             continue
-        short = f"{_short_shift(t['give_day'], t['give_part'])} ↔ {_short_shift(t['want_day'], t['want_part'])}"
-        found.append((f"🟡 Swap waiting for the other volunteer: {short}", None, f"trade:cancel:{code}",
-                      _shift_text(t["give_day"], t["give_part"])))
+        short = T("{mine} ↔ {theirs}", mine=_short_shift(t['give_day'], t['give_part']),
+                  theirs=_short_shift(t['want_day'], t['want_part']))
+        found.append((T("🟡 Swap waiting for the other volunteer: {swap}", swap=short), None, f"trade:cancel:{code}",
+                      _shift_text(t["give_day"], t["give_part"], True)))
     for a_chat, a, _aid, rec in _partner_swaps(chat_id):
         p = rec["partner"]
         if rec.get("status") != "pending" or not rec.get("trade") or not _dates_ok(rec.get("give_day"), p.get("day")):
             continue
-        found.append((f"🟡 Swap with {_esc(_full_name(a))} waiting for a coordinator: {_my_short(a_chat, rec, 'b')}",
-                      None, f"trade:out:{rec['trade']}", _shift_text(p["day"], p["part"])))
+        found.append((T("🟡 Swap with {name} waiting for a coordinator: {swap}", name=_esc(_full_name(a)),
+                        swap=_my_short(a_chat, rec, 'b')),
+                      None, f"trade:out:{rec['trade']}", _shift_text(p["day"], p["part"], True)))
     lines, rows = "", []
+    forms = sum(1 for f in found if f[1])
     for line, row, cancel_cb, shift in found:
         lines += line + "\n"
         if row:
+            if forms > 1:
+                # two forms on one screen never carry the same label (the menu shows a label once)
+                row = [dict(row[0], text=T("👉 Open form and press Submit · {when}", when=shift))]
             rows.append(row)
-        rows.append([(SWAP_CANCEL + (f" · {shift}" if len(found) > 1 else ""), f"swstop:{cancel_cb}")])
+        rows.append([(T("❌ Cancel this swap · {shift}", shift=shift) if len(found) > 1 else T_dyn(SWAP_CANCEL),
+                      f"swstop:{cancel_cb}")])
     return lines, rows
 
 
@@ -5645,21 +6215,27 @@ def _queue_swap_sent(a_chat, aid, rec: dict) -> None:
     '🟡 Swap sent to the coordinators' confirmation for the volunteer(s). It
     goes through the durable queue, so a restart sends it, once
     (resume_after_restart calls this too when it had to post the swap itself)."""
-    waiting = "I'll message you here when they answer. <b>Nothing has changed yet.</b>"
-    give = _shift_text(rec["give_day"], rec["give_part"])
+    def sent_block(key, day, part, instead):
+        # As data: worded in the reader's language when it goes out.
+        return [_L(N("🟡 <b>Swap sent to the coordinators.</b>")), "\n",
+                _L(N("🔴 You give up: {shift}"), shift=_L_shift(day, part)), "\n",
+                _L(N("🟢 You take: {shift}"), shift=_L_esc(_L_take(_take_data(a_chat, rec, key), instead))), "\n\n",
+                _L(N("I'll message you here when they answer. <b>Nothing has changed yet.</b>"))]
+
+    def stop_rows(data):
+        return [[[_L(SWAP_CANCEL), data]]] + _L_MENU_ROW
+
     partner = rec.get("partner")
     if not partner:
-        _queue_message(a_chat, f"🟡 <b>Swap sent to the coordinators.</b>\n🔴 You give up: {give}\n"
-                               f"🟢 You take: {_esc(rec.get('instead'))}\n\n{waiting}",
-                       kb([[(SWAP_CANCEL, f"swstop:swdrop:{aid}")], [_MENU_BTN]]))
+        _queue_say(a_chat, sent_block("a", rec["give_day"], rec["give_part"], rec.get("instead")),
+                   stop_rows(f"swstop:swdrop:{aid}"))
         return
-    _queue_message(a_chat, f"🤝 {_esc(partner.get('name'))} said <b>Yes</b> to the swap.\n"
-                           f"🟡 <b>Swap sent to the coordinators.</b>\n{waiting}",
-                   kb([[(SWAP_CANCEL, f"swstop:swdrop:{aid}")], [_MENU_BTN]]))
-    _queue_message(partner["chat"], f"🟡 <b>Swap sent to the coordinators.</b>\n"
-                                    f"🔴 You give up: {_shift_text(partner['day'], partner['part'])}\n"
-                                    f"🟢 You take: {_esc(partner.get('instead'))}\n\n{waiting}",
-                   kb([[(SWAP_CANCEL, f"swstop:trade:out:{rec.get('trade')}")], [_MENU_BTN]]))
+    _queue_say(a_chat, [_L(N("🤝 {name} said <b>Yes</b> to the swap."), name=_esc(partner.get('name'))), "\n",
+                        _L(N("🟡 <b>Swap sent to the coordinators.</b>")), "\n",
+                        _L(N("I'll message you here when they answer. <b>Nothing has changed yet.</b>"))],
+               stop_rows(f"swstop:swdrop:{aid}"))
+    _queue_say(partner["chat"], sent_block("b", partner["day"], partner["part"], partner.get("instead")),
+               stop_rows(f"swstop:trade:out:{rec.get('trade')}"))
 
 
 def _swap_solo(chat_id, u) -> None:
@@ -5676,27 +6252,28 @@ def _swap_solo(chat_id, u) -> None:
     if hit:
         _swap_dup_screen(chat_id, hit)
         return
-    give = _shift_text(give_day, give_part)
-    instead = _shift_text(sw["want_day"], sw["want_part"])
-    if sw["want_day"] == give_day:
-        part = _SWAP_PART[sw["want_part"]]
-        kind, reason = "same", f"SWAP: wants {part} the same day instead. Please add to {part}."
-    else:
-        kind, reason = "day", f"SWAP: wants {instead} instead. Please add to that shift."
+    with use_lang("en"):  # what the coordinators and the form read
+        instead = _shift_text(sw["want_day"], sw["want_part"])
+        if sw["want_day"] == give_day:
+            part = _SWAP_PART[sw["want_part"]]
+            kind, reason = "same", f"SWAP: wants {part} the same day instead. Please add to {part}."
+        else:
+            kind, reason = "day", f"SWAP: wants {instead} instead. Please add to that shift."
     aid, rec = _swap_submit(chat_id, u, give_day, give_part, kind, instead, reason,
                             want=(sw["want_day"], sw["want_part"]))
     if rec is None:
         # Step 3 again, one tap to retry; the swap in progress is kept (also
         # past the 30-minute step expiry: the message asks to come back later).
         sw["retry"] = _utcnow().isoformat(timespec="seconds")
-        send_message(chat_id, "⚠️ I couldn't reach the coordinators. <b>Nothing was sent.</b>\n"
-                              f"🔴 You give up: {give}\n🟢 You take: {instead}\n"
-                              "Please try again in a few minutes.",
-                     kb([[("🔁 Try again", "swhow:solo")], [_MENU_BTN]]))
+        send_message(chat_id, T("⚠️ I couldn't reach the coordinators. <b>Nothing was sent.</b>") + "\n"
+                     + T("🔴 You give up: {shift}", shift=_shift_text(give_day, give_part)) + "\n"
+                     + T("🟢 You take: {shift}", shift=_shift_text(sw["want_day"], sw["want_part"])) + "\n"
+                     + T("Please try again in a few minutes."),
+                     kb([[(T("🔁 Try again"), "swhow:solo")], [_menu_btn()]]))
         return
     reset_answers(u)
     if rec["status"] == "approved":
-        _swap_deliver(chat_id, u, aid, rec, "⚠️ <b>Not sent yet.</b>")
+        _swap_deliver(chat_id, u, aid, rec, (LEAD_NOT_SENT, {}))
         return
     _queue_swap_sent(chat_id, aid, rec)
     _flush_group_outbox()
@@ -5714,15 +6291,17 @@ def withdraw_swap(chat_id, u, aid) -> None:
             if t is not None:
                 t["status"] = "withdrawn"
     if rec is None:
-        send_message(chat_id, "That swap was already answered or cancelled.", kb([[_MENU_BTN]]))
+        send_message(chat_id, T("That swap was already answered or cancelled."), kb([[_menu_btn()]]))
         return
     _refresh_post(chat_id, aid, rec)
-    send_message(chat_id, f"❌ Swap cancelled. Your shift {_shift_text(rec['give_day'], rec['give_part'])} is unchanged.",
-                 kb([[_MENU_BTN]]))
+    send_message(chat_id, T("❌ Swap cancelled. Your shift {shift} is unchanged.",
+                            shift=_shift_text(rec['give_day'], rec['give_part'])),
+                 kb([[_menu_btn()]]))
     partner = rec.get("partner")
     if partner and partner.get("chat") in users:
-        send_message(partner["chat"], f"❌ {html.escape(_full_name(u), quote=False)} cancelled the swap. "
-                                      "Your shift is unchanged.", kb([[_MENU_BTN]]))
+        with use_lang(lang_for(partner["chat"])):
+            send_message(partner["chat"], T("❌ {name} cancelled the swap. Your shift is unchanged.",
+                                            name=html.escape(_full_name(u), quote=False)), kb([[_menu_btn()]]))
     if u.get("step") == "swap_how" and _swap_ready(u.get("_swap") or {}):
         # Came from "You already have a swap": back to Step 3.
         ask_swap_how(chat_id, u)
@@ -5787,8 +6366,9 @@ def handle_approval_tap(group_chat, message_id, data, from_user) -> str:
     _refresh_post(v_chat, aid, rec, (group_chat, message_id))
     if expired:
         for c, day, part in people:
-            send_message(c, f"Your swap for {_shift_text(day, part)} expired because nobody answered in time.",
-                         kb([[_MENU_BTN]]))
+            with use_lang(lang_for(c)):
+                send_message(c, T("Your swap for {shift} expired because nobody answered in time.",
+                                  shift=_shift_text(day, part)), kb([[_menu_btn()]]))
         return "This swap expired: that date has passed."
     safe_who = html.escape(who, quote=False)
     names = " and ".join(str(p["name"]).split(" ")[0] for p in _swap_people(v_chat, rec))
@@ -5796,11 +6376,11 @@ def handle_approval_tap(group_chat, message_id, data, from_user) -> str:
         with _req_lock:
             rec.pop("_tap", None)
         for c, day, part in people:
-            _queue_message(c, f"❌ Your swap for {_shift_text(day, part)} was not approved ({safe_who}). "
-                              "Your shift stays the same.", kb([[_MENU_BTN]]))
+            _queue_say(c, _L(N("❌ {name} did not approve your swap for {shift}. Your shift stays the same."),
+                             shift=_L_shift(day, part), name=safe_who), _L_MENU_ROW)
         _flush_group_outbox()
         return f"Declined. {names} was told." if len(people) == 1 else f"Declined. {names} were told."
-    _swap_deliver(v_chat, u, aid, rec, f"✅ Approved by {safe_who}.")
+    _swap_deliver(v_chat, u, aid, rec, (LEAD_APPROVED, {"name": safe_who}))
     return f"Approved. {names} got the form to send."
 
 
@@ -5837,8 +6417,9 @@ def _expire_swaps(chat_id, u) -> None:
         if partner and partner.get("chat") in users:
             people.append((partner["chat"], partner["day"], partner["part"]))
         for c, day, part in people:
-            send_message(c, f"Your swap for {_shift_text(day, part)} expired.",
-                         None if c == chat_id else kb([[_MENU_BTN]]))
+            with use_lang(lang_for(c)):
+                send_message(c, T("Your swap for {shift} expired.", shift=_shift_text(day, part)),
+                             None if c == chat_id else kb([[_menu_btn()]]))
         _refresh_post(a_chat, aid, rec)
 
 
@@ -5873,22 +6454,22 @@ def _trade_closed_text(chat_id, found) -> "str | None":
     """Why this volunteer can't answer the offer (None when they can, or when
     they are the one who already said Yes)."""
     if not found or not found[2].get("want_day") or not found[2].get("give_day"):
-        return "That swap is no longer open."
+        return T("That swap is no longer open.")
     _a_chat, a, t = found
-    first = _esc(a.get("first_name") or "They")
-    full = _esc(_full_name(a)) or "This volunteer"
+    first = _esc(a.get("first_name") or T("They"))
+    full = _esc(_full_name(a)) or T("This volunteer")
     status = t.get("status")
     if status == "agreed":
         if t.get("with") == chat_id:
             return None
-        return f"{first} already arranged this swap with someone else, so it is no longer open."
+        return T("{name} already arranged this swap with someone else, so it is no longer open.", name=first)
     if status != "open":
-        return "This swap was cancelled."
+        return T("This swap was cancelled.")
     if not _dates_ok(t.get("give_day"), t.get("want_day")):
-        return f"{full}'s swap is no longer open: that day has passed."
+        return T("{name}'s swap is no longer open: that day has passed.", name=full)
     if not _trade_fresh(t):
-        return (f"{full}'s swap is no longer open: nobody answered within 7 days. "
-                f"Please ask {first} to send it again.")
+        return T("{name}'s swap is no longer open: nobody answered within 7 days. "
+                 "Please ask {first} to send it again.", name=full, first=first)
     return None
 
 
@@ -5901,23 +6482,23 @@ def _trade_said_yes(chat_id, found, code) -> None:
     status = rec.get("status")
     me = users.get(chat_id) or {}
     if status == "pending":
-        send_message(chat_id, "You already said Yes. Waiting for a coordinator.",
-                     kb([[(SWAP_CANCEL, f"swstop:trade:out:{code}")], [_TRADE_MENU]]))
+        send_message(chat_id, T("You already said Yes. Waiting for a coordinator."),
+                     kb([[(T_dyn(SWAP_CANCEL), f"swstop:trade:out:{code}")], [_trade_menu()]]))
     elif status == "approved":
         mine = next((r for r in _approved_unsent(me) if r.get("swap_aid") == aid), None)
         if mine is not None:
-            send_message(chat_id, f"You already said Yes. ✅ The swap is approved. {_LAST_STEP}",
+            send_message(chat_id, T("You already said Yes. ✅ The swap is approved.") + " " + T_dyn(_LAST_STEP),
                          _form_markup(_unsent_url(me, mine), aid))
         elif (rec.get("todo") or {}).get("state") == "done":
-            send_message(chat_id, "✅ This swap is done. Your new shift is confirmed: "
-                                  f"{_shift_text(t['give_day'], t['give_part'])}.", kb([[_TRADE_MENU]]))
+            send_message(chat_id, T("✅ This swap is done. Your new shift is confirmed: {shift}.",
+                                    shift=_shift_text(t['give_day'], t['give_part'])), kb([[_trade_menu()]]))
         else:
-            send_message(chat_id, "You already said Yes. The swap is approved.", kb([[_TRADE_MENU]]))
+            send_message(chat_id, T("You already said Yes. The swap is approved."), kb([[_trade_menu()]]))
     elif status == "declined":
-        send_message(chat_id, "A coordinator did not approve this swap. Your shift stays the same.",
-                     kb([[_TRADE_MENU]]))
+        send_message(chat_id, T("A coordinator did not approve this swap. Your shift stays the same."),
+                     kb([[_trade_menu()]]))
     else:
-        send_message(chat_id, "This swap was cancelled.", kb([[_TRADE_MENU]]))
+        send_message(chat_id, T("This swap was cancelled."), kb([[_trade_menu()]]))
 
 
 def start_trade_offer(chat_id, u, shifts=None):
@@ -5963,42 +6544,83 @@ def start_trade_offer(chat_id, u, shifts=None):
     if name:
         link = f"https://t.me/{name}?start=trade_{code}"
         share = "https://t.me/share/url?" + urllib.parse.urlencode(
-            {"url": link, "text": f"Jai Swaminarayan. {_full_name(u)} asks: can you swap shifts? "
-                                  f"You take my {give}. I take your {want}. "
-                                  "Tap the link and answer Yes or No."},
+            {"url": link, "text": _share_text(u, sw)},
             quote_via=urllib.parse.quote,
         )
-        rows.append([{"text": "📤 Send the question to them", "url": share}])
-        how = ("Tap the button below and choose the volunteer you're swapping with. "
-               "They only have to answer <b>Yes</b> or <b>No</b>.")
+        rows.append([{"text": T("📤 Send the question to them"), "url": share}])
+        how = T("Tap the button below and choose the volunteer you're swapping with. "
+                "They only have to answer <b>Yes</b> or <b>No</b>.")
     else:
-        how = f"Ask the other volunteer to send this to this bot:\n<code>/trade {code}</code>"
-    rows.append([{"text": SWAP_CANCEL, "callback_data": f"swstop:trade:cancel:{code}"}])
-    rows.append([{"text": "🏠 Menu", "callback_data": "trade:menu"}])
+        how = T("Ask the other volunteer to send this to this bot:\n<code>/trade {code}</code>", code=code)
+    rows.append([{"text": T_dyn(SWAP_CANCEL), "callback_data": f"swstop:trade:cancel:{code}"}])
+    rows.append([{"text": T("🏠 Menu"), "callback_data": "trade:menu"}])
     if shifts is None:
         reset_answers(u)
     send_message(
         chat_id,
-        f"<b>Almost done.</b>\n🔴 You give up: {give}\n🟢 You take: {want}\n\n{how}\n\n"
-        "I'll message you when they answer. <b>Nothing changes until then.</b>",
+        T("<b>Almost done.</b>") + "\n" + T("🔴 You give up: {shift}", shift=give) + "\n"
+        + T("🟢 You take: {shift}", shift=want) + f"\n\n{how}\n\n"
+        + T("I'll message you when they answer. <b>Nothing changes until then.</b>"),
         {"inline_keyboard": rows},
     )
+
+
+def _share_text(u: dict, sw: dict) -> str:
+    """The message the volunteer forwards to the one they swap with. Nobody
+    knows which language THAT person reads, so (with Gujarati switched on) it
+    says the same thing twice: English, then Gujarati. The screens the link
+    opens are in the receiver's own language."""
+    def one():
+        return T("Jai Swaminarayan. {name} asks: can you swap shifts? "
+                 "You take my {give}. I take your {want}. "
+                 "Tap the link and answer Yes or No.", name=_full_name(u),
+                 give=_shift_text(sw["give_day"], sw["give_part"]), want=_shift_text(sw["want_day"], sw["want_part"]))
+    with use_lang("en"):
+        text = one()
+    if GUJARATI_ENABLED:
+        with use_lang("gu"):
+            twin = one()
+        if twin != text and i18n.GU.get("Jai Swaminarayan. {name} asks: can you swap shifts? You take my {give}. "
+                                        "I take your {want}. Tap the link and answer Yes or No."):
+            text += "\n\n" + twin
+    return text
 
 
 def show_trade_offer(chat_id, u, code):
     """The other volunteer opened the link: the whole swap is already decided,
     so the only thing asked is Yes or No."""
     found = _find_trade(code)
-    menu = kb([[_TRADE_MENU]])
+    menu = kb([[_trade_menu()]])
     if not found or not found[2].get("want_day"):
-        send_message(chat_id, "That swap is no longer open.", menu)
+        send_message(chat_id, T("That swap is no longer open."), menu)
         return
     a_chat, a, t = found
     if a_chat == chat_id:
-        send_message(chat_id, "That's your own swap. Send it to the volunteer you're swapping with.", menu)
+        send_message(chat_id, T("That's your own swap. Send it to the volunteer you're swapping with."), menu)
         return
     if a.get("side") != u.get("side"):
-        send_message(chat_id, f"That swap is for {SIDE_NAMES.get(a.get('side'), 'another side')} volunteers.", menu)
+        # final review: still refused (Bhaiyo and Bheno have separate schedules), but said kindly and
+        # clearly to BOTH people: the one who opened the link, and (once) the one who sent it.
+        if a.get("side") not in SIDE_NAMES or u.get("side") not in SIDE_NAMES:
+            send_message(chat_id, T("That swap is no longer open."), menu)
+            return
+        send_message(chat_id, T("Sorry, this swap can't be done here. {name} is on the {theirs} schedule and you are on the "
+                                "{yours} schedule. The two schedules are separate, so a shift can only be swapped with a "
+                                "volunteer on your own side.\n<b>Nothing has changed for you.</b>",
+                                name=_esc(_full_name(a)), theirs=T_dyn(SIDE_SHORT[a["side"]]), yours=T_dyn(SIDE_SHORT[u["side"]])),
+                     menu)
+        with _req_lock:
+            told = t.setdefault("cross", [])
+            first_time = chat_id not in told and t.get("status") == "open" and _dates_ok(t.get("give_day"), t.get("want_day"))
+            if first_time:
+                told.append(chat_id)
+        if first_time:
+            with use_lang(lang_for(a_chat)):
+                send_message(a_chat, T("❌ {name} opened your swap, but {name} is on the {theirs} schedule. A shift can only be "
+                                       "swapped with a volunteer on your own side ({yours}).\nYour shift {shift} is unchanged.",
+                                       name=_esc(_full_name(u)), theirs=T_dyn(SIDE_SHORT[u["side"]]),
+                                       yours=T_dyn(SIDE_SHORT[a["side"]]), shift=_shift_text(t["give_day"], t["give_part"])),
+                             kb([[(T("🔁 Ask someone else"), f"trade:again:{code}")], [_trade_menu()]]))
         return
     closed = _trade_closed_text(chat_id, found)
     if closed:
@@ -6008,22 +6630,24 @@ def show_trade_offer(chat_id, u, code):
         _trade_said_yes(chat_id, found, code)
         return
     if chat_id in (t.get("no") or []):
-        send_message(chat_id, "You already said No to this swap.", menu)
+        send_message(chat_id, T("You already said No to this swap."), menu)
         return
     who = html.escape(_full_name(a), quote=False)
-    first = html.escape(a.get("first_name") or "They", quote=False)
+    first = html.escape(a.get("first_name") or T("They"), quote=False)
     u["step"] = "trade_answer"
     u["_trade"] = code
     send_message(
         chat_id,
-        f"<b>{who} asks: can you swap shifts?</b>\n\n"
-        f"🔴 You give up: <b>{_shift_text(t['want_day'], t['want_part'])}</b> ({first} takes it)\n"
-        f"🟢 You take: <b>{_shift_text(t['give_day'], t['give_part'])}</b> ({first}'s shift)\n\n"
-        "Is that OK?",
-        kb([[("✅ Yes", f"trade:yes:{code}"), ("❌ No", f"trade:no:{code}")]]),
+        T("<b>{name} asks: can you swap shifts?</b>\n\n"
+          "🔴 You give up: <b>{give}</b> ({first} takes it)\n"
+          "🟢 You take: <b>{take}</b> ({first}'s shift)\n\n"
+          "Is that OK?", name=who, first=first,
+          give=_shift_text(t['want_day'], t['want_part']), take=_shift_text(t['give_day'], t['give_part'])),
+        kb([[(T("✅ Yes"), f"trade:yes:{code}"), (T("❌ No"), f"trade:no:{code}")]]),
     )
 
 
+@english
 def _trade_reason(me: dict, other: dict, their_shift: str) -> str:
     o = _full_name(other)
     return (f"TRADE with {o} (both agreed in Telegram): {o} covers this shift; "
@@ -6042,15 +6666,22 @@ def _trade_withdraw(chat_id, u, found, code) -> None:
             rec["status"] = "withdrawn"
             rec["withdrawn_by"] = _full_name(u)
             t["status"] = "withdrawn"
-    menu = kb([[_TRADE_MENU]])
+    menu = kb([[_trade_menu()]])
     if status == "approved":
         mine = next((r for r in _approved_unsent(u) if r.get("swap_aid") == t.get("aid")), None)
         if mine is not None:
             cancel_approved_swap(chat_id, u, t["aid"])
             return
-        first = _esc(a.get("first_name") or "the other volunteer")
-        send_message(chat_id, f"This swap is already approved and your form was sent. If you can't do it, "
-                              f"tap ↩️ I can come after all in the menu, and tell {first}.", menu)
+        first = _esc(a.get("first_name") or T("the other volunteer"))
+        # final review: the way out is ON this message (the menu's button has another label), then Menu
+        sent = next((r for r in reversed(u.get("requests") or []) if r.get("swap_aid") == t.get("aid")
+                     and r.get("kind") == "absence" and r.get("status") in ("sent", "applied", "pending", "review")), None)
+        rows = ([[(T("↩️ I can come · {when}", when=_rec_when(sent, button=True)), f"latest:cancel:{sent['ref']}")]]
+                if sent is not None and cancel_enabled() else [])
+        send_message(chat_id, T("This swap is already approved and your form was sent. If you can't do it after all, "
+                                "tap ↩️ I can come below, and tell {name}.", name=first) if rows else
+                     T("This swap is already approved and your form was sent. If you can't do it after all, "
+                       "please tell {name} and a coordinator.", name=first), kb(rows + [[_trade_menu()]]))
         return
     if status != "pending":
         _trade_said_yes(chat_id, found, code)
@@ -6058,24 +6689,27 @@ def _trade_withdraw(chat_id, u, found, code) -> None:
     _refresh_post(a_chat, t.get("aid"), rec)
     if u.get("step") == "trade_answer" and u.get("_trade") == code:
         reset_answers(u)
-    send_message(chat_id, f"❌ Swap cancelled. Your shift {b_shift} is unchanged.", menu)
-    send_message(a_chat, f"❌ {_esc(_full_name(u))} cancelled the swap. Your shift {a_shift} is unchanged.",
-                 kb([[("🔁 Ask someone else", f"trade:again:{code}")], [_TRADE_MENU]]))
+    send_message(chat_id, T("❌ Swap cancelled. Your shift {shift} is unchanged.", shift=b_shift), menu)
+    with use_lang(lang_for(a_chat)):
+        send_message(a_chat, T("❌ {name} cancelled the swap. Your shift {shift} is unchanged.", name=_esc(_full_name(u)),
+                               shift=_shift_text(t["give_day"], t["give_part"])),
+                     kb([[(T("🔁 Ask someone else"), f"trade:again:{code}")], [_trade_menu()]]))
     _reshow_offer(chat_id, u, code)
 
 
 def _trade_yes(chat_id, u, found, code) -> None:
     """Yes: the whole swap was set by the volunteer who asked."""
     a_chat, a, t = found
-    menu = kb([[_TRADE_MENU]])
-    a_shift = _shift_text(t["give_day"], t["give_part"])
-    b_shift = _shift_text(t["want_day"], t["want_part"])
-    first = _esc(a.get("first_name") or "They")
+    menu = kb([[_trade_menu()]])
+    with use_lang("en"):  # for the coordinators and the form (the swap's record)
+        a_shift = _shift_text(t["give_day"], t["give_part"])
+        b_shift = _shift_text(t["want_day"], t["want_part"])
+    first = _esc(a.get("first_name") or T("They"))
     if (_swap_conflict(a_chat, a, t["give_day"], t["give_part"], links=False)
             or _approved_hit(a, t["give_day"], t["give_part"]) is not None):
         with _req_lock:
             t["status"] = "cancelled"
-        send_message(chat_id, f"{first} already has a swap for that shift, so this one is no longer open.", menu)
+        send_message(chat_id, T("{name} already has a swap for that shift, so this one is no longer open.", name=first), menu)
         return
     ready = _approved_hit(u, t["want_day"], t["want_part"])
     if ready is not None:
@@ -6090,7 +6724,7 @@ def _trade_yes(chat_id, u, found, code) -> None:
         if claimed:
             t.update({"status": "agreed", "with": chat_id, "b_day": t["want_day"], "b_part": t["want_part"]})
     if not claimed:
-        send_message(chat_id, _trade_closed_text(chat_id, found) or "That swap is no longer open.", menu)
+        send_message(chat_id, _trade_closed_text(chat_id, found) or T("That swap is no longer open."), menu)
         return
     b_name = _esc(_full_name(u))
     aid, rec = _swap_submit(
@@ -6108,13 +6742,14 @@ def _trade_yes(chat_id, u, found, code) -> None:
             t["told_unreachable"] = True
         if not _busy_elsewhere(u, code):
             u["step"], u["_trade"] = "trade_answer", code
-        send_message(chat_id, "⚠️ I couldn't reach the coordinators. <b>Nothing was sent.</b> "
-                              "Please tap Yes again in a few minutes.",
-                     kb([[("✅ Yes", f"trade:yes:{code}"), ("❌ No", f"trade:no:{code}")]]))
+        send_message(chat_id, T("⚠️ I couldn't reach the coordinators. <b>Nothing was sent.</b> "
+                                "Please tap Yes again in a few minutes."),
+                     kb([[(T("✅ Yes"), f"trade:yes:{code}"), (T("❌ No"), f"trade:no:{code}")]]))
         if tell_asker:
-            send_message(a_chat, f"⚠️ {b_name} said Yes to your swap, but I couldn't reach the coordinators. "
-                                 "<b>Nothing was sent.</b> They will tap Yes again in a few minutes.",
-                         kb([[_TRADE_MENU]]))
+            with use_lang(lang_for(a_chat)):
+                send_message(a_chat, T("⚠️ {name} said Yes to your swap, but I couldn't reach the coordinators. "
+                                       "<b>Nothing was sent.</b> They will tap Yes again in a few minutes.", name=b_name),
+                             kb([[_trade_menu()]]))
         return
     with _req_lock:
         t["aid"] = aid
@@ -6122,7 +6757,7 @@ def _trade_yes(chat_id, u, found, code) -> None:
         reset_answers(u)
     if rec["status"] == "approved":
         # No coordinators' group: both go straight to their own form.
-        _swap_deliver(a_chat, a, aid, rec, f"🤝 {b_name} said <b>Yes</b>.", "⚠️ <b>Not sent yet.</b>")
+        _swap_deliver(a_chat, a, aid, rec, (LEAD_SAID_YES, {"name": b_name}), (LEAD_NOT_SENT, {}))
         return
     _queue_swap_sent(a_chat, aid, rec)
     _flush_group_outbox()
@@ -6155,7 +6790,7 @@ def handle_swap_callback(chat_id, u, kind, value, message_id=None):
             sw["want_day"] = sw["give_day"]
             sw["want_part"] = "pm" if sw["give_part"] == "am" else "am"
             if message_id:
-                edit_message(chat_id, message_id, f"Day I want instead: <b>{_nice(sw['give_day'])}</b>")
+                edit_message(chat_id, message_id, T("Day I want instead: <b>{day}</b>", day=_nice(sw['give_day'])))
             ask_swap_how(chat_id, u)
             return
         if step != "swap_want_part" or value not in _SWAP_PART or not sw.get("give_day") or not sw.get("want_day"):
@@ -6169,7 +6804,7 @@ def handle_swap_callback(chat_id, u, kind, value, message_id=None):
             _swap_stale(chat_id, u)
             return
         if not _dates_ok(sw["give_day"], sw["want_day"]):
-            _say_then_menu(chat_id, u, "That day has passed.")
+            _say_then_menu(chat_id, u, T_dyn(NOTE_PASSED))
             return
         if value == "person":
             start_trade_offer(chat_id, u)
@@ -6191,16 +6826,16 @@ def handle_swap_callback(chat_id, u, kind, value, message_id=None):
         _back_to_menu(chat_id, u)
         return
     found = _find_trade(code)
-    menu = kb([[_TRADE_MENU]])
+    menu = kb([[_trade_menu()]])
     if sub in ("cancel", "again"):
         # The volunteer who asked: take the link back / make a new one.
         if not found or found[0] != chat_id:
-            _say_then_menu(chat_id, u, _STALE_BUTTON)
+            _say_then_menu(chat_id, u, T_dyn(_STALE_BUTTON))
             return
         t = found[2]
         if sub == "again":
             if not _dates_ok(t.get("give_day"), t.get("want_day")):
-                _say_then_menu(chat_id, u, "That day has passed.")
+                _say_then_menu(chat_id, u, T_dyn(NOTE_PASSED))
                 return
             start_trade_offer(chat_id, u, shifts=t)
             return
@@ -6212,10 +6847,11 @@ def handle_swap_callback(chat_id, u, kind, value, message_id=None):
             if was_open:
                 t["status"] = "cancelled"
         if not was_open:
-            send_message(chat_id, "That swap was already answered or cancelled.", kb([[_MENU_BTN]]))
+            send_message(chat_id, T("That swap was already answered or cancelled."), kb([[_menu_btn()]]))
             return
-        send_message(chat_id, f"❌ Swap cancelled. Your shift {_shift_text(t['give_day'], t['give_part'])} is unchanged.",
-                     kb([[_MENU_BTN]]))
+        send_message(chat_id, T("❌ Swap cancelled. Your shift {shift} is unchanged.",
+                                shift=_shift_text(t['give_day'], t['give_part'])),
+                     kb([[_menu_btn()]]))
         if u.get("step") == "swap_how" and _swap_ready(u.get("_swap") or {}):
             ask_swap_how(chat_id, u)
         elif u.get("step") == "swap_give_part" and (u.get("_swap") or {}).get("give_part") in _SWAP_PART:
@@ -6223,11 +6859,11 @@ def handle_swap_callback(chat_id, u, kind, value, message_id=None):
         _reshow_offer(chat_id, u, code)
         return
     if sub not in ("yes", "no", "out") or not found or found[0] == chat_id or not found[2].get("want_day"):
-        send_message(chat_id, "That swap is no longer open.", menu)
+        send_message(chat_id, T("That swap is no longer open."), menu)
         return
     a_chat, a, t = found
     if a.get("side") != u.get("side") or not has_profile(u):
-        send_message(chat_id, "That swap is no longer open.", menu)
+        send_message(chat_id, T("That swap is no longer open."), menu)
         return
     closed = _trade_closed_text(chat_id, found)
     if closed:
@@ -6241,7 +6877,7 @@ def handle_swap_callback(chat_id, u, kind, value, message_id=None):
             _trade_withdraw(chat_id, u, found, code)
         return
     if sub == "out":
-        send_message(chat_id, "That swap is no longer open.", menu)
+        send_message(chat_id, T("That swap is no longer open."), menu)
         return
     if sub == "no":
         # One person's No never closes the link for anyone else.
@@ -6252,11 +6888,13 @@ def handle_swap_callback(chat_id, u, kind, value, message_id=None):
                 said.append(chat_id)
         if not _busy_elsewhere(u, code):
             reset_answers(u)
-        send_message(chat_id, "OK, no swap. Nothing was changed.", menu)
+        send_message(chat_id, T("OK, no swap. Nothing was changed."), menu)
         if first_no:
-            send_message(a_chat, f"❌ {html.escape(_full_name(u), quote=False)} can't swap for "
-                                 f"{_shift_text(t['give_day'], t['give_part'])}. Your shift is unchanged.",
-                         kb([[("🔁 Ask someone else", f"trade:again:{code}")], [_TRADE_MENU]]))
+            with use_lang(lang_for(a_chat)):
+                send_message(a_chat, T("❌ {name} can't swap for {shift}. Your shift is unchanged.",
+                                       name=html.escape(_full_name(u), quote=False),
+                                       shift=_shift_text(t['give_day'], t['give_part'])),
+                             kb([[(T("🔁 Ask someone else"), f"trade:again:{code}")], [_trade_menu()]]))
         return
     _trade_yes(chat_id, u, found, code)
 
@@ -6287,11 +6925,11 @@ def swap_undo(chat_id, u, ref) -> bool:
     done = any(r.get("kind") == "absence" and r.get("undoes") == key
                and r.get("status") in ("sent", "applied", "pending", "review") for r in reqs)
     if (back is None and old.get("status") != "cancelled") or done:
-        _menu_with_note(chat_id, u, "That absence is not cancelled.")
+        _menu_with_note(chat_id, u, T("That absence is not cancelled."))
         return True
     reason = old.get("swap_reason") or f"SWAP: wants {old['swap']} instead."
     keep = {k: old[k] for k in ("swap_aid", "swap_owner", "partner_chat", "partner_name", "partner_shift",
-                                "partner_ref", "swap_who") if k in old}
+                                "partner_day", "partner_part", "partner_ref", "swap_who") if k in old}
     keep["undoes"] = key
     # A second tap shows the same form again: never one more request per tap.
     again = next((r for r in reqs if r.get("kind") == "absence" and r.get("undoes") == key
@@ -6302,7 +6940,7 @@ def swap_undo(chat_id, u, ref) -> bool:
     else:
         req, url = _swap_form(chat_id, u, _fmt_date(day), part,
                               "trade" if old.get("partner_chat") is not None else "day",
-                              old["swap"], reason, group=old.get("swap_group"), extra=keep)
+                              old["swap"], reason, group=old.get("swap_group"), extra=keep, take=old.get("swap_take"))
     if req is not None:
         with _req_lock:
             # Both sides' pointers follow the new request.
@@ -6317,8 +6955,9 @@ def swap_undo(chat_id, u, ref) -> bool:
                     appr["ref"] = req["ref"]
                 elif (appr.get("partner") or {}).get("chat") == chat_id:
                     appr["partner"]["ref"] = req["ref"]
-    send_message(chat_id, f"<b>Undoing your cancel:</b> this puts your swap back. {_LAST_STEP}\n"
-                          f"🔁 {_req_shift(old)} → {_esc(old['swap'])}", _form_markup(url))
+    send_message(chat_id, T("<b>Undoing your cancel:</b> this puts your swap back.") + " " + T_dyn(_LAST_STEP) + "\n"
+                 + T("🔁 {give} → {take}", give=_req_shift(old), take=_esc(_take_words(old.get("swap_take"), old['swap']))),
+                 _form_markup(url))
     return True
 
 
@@ -6342,6 +6981,7 @@ def _swap_late_candidates(by_user: dict, is_owner, kind, first, last, when) -> N
             by_user.setdefault(chat_id, []).append(r)
 
 
+@english
 def _swap_narrow(pool: dict, rid, first, last, part) -> dict:
     """Several volunteers share the last 4 digits and a swap is among the
     candidates (two people trading halves of the same day). Tell them apart
@@ -6387,7 +7027,7 @@ except ValueError:
     SWAP_DAILY_SUMMARY_HOUR = 8
 COORD_TICK_SECONDS = 60
 TODO_LIST_MAX = 40
-_PART_PLAIN = {"am": "Morning", "pm": "Afternoon", "full": "Whole day"}
+_PART_PLAIN = {"am": N("Morning"), "pm": N("Afternoon"), "full": N("Whole day")}
 _TODO_WORDS = ("/todo", "/pending", "todo", "to do", "pending", "open")
 _NO_BUTTONS = {"inline_keyboard": []}
 
@@ -6463,17 +7103,21 @@ def _take_text(person: dict) -> str:
     return _shift_text(day, part) if day and part else str(person.get("instead") or "")
 
 
+def _part_plain(part) -> str:
+    return T_dyn(_PART_PLAIN[part]) if part in _PART_PLAIN else str(part or "")
+
+
 def _short_shift(day, part) -> str:
-    return f"{_nice(day)} {_PART_PLAIN.get(part, part)}"
+    return T("{day} {part}", day=_nice(day), part=_part_plain(part))
 
 
 def _short_swap(give, take, instead="") -> str:
     """'Wed, Dec 30 Morning → Afternoon' / 'Wed, Dec 30 Morning → Sat, Jan 2 Afternoon'."""
     if not (take and take[0] and take[1]):
-        return f"{_short_shift(*give)} → {instead}"
+        return T("{give} → {take}", give=_short_shift(*give), take=instead)
     if take[0] == give[0]:
-        return f"{_short_shift(*give)} → {_PART_PLAIN.get(take[1], take[1])}"
-    return f"{_short_shift(*give)} → {_short_shift(*take)}"
+        return T("{give} → {take}", give=_short_shift(*give), take=_part_plain(take[1]))
+    return T("{give} → {take}", give=_short_shift(*give), take=_short_shift(*take))
 
 
 def _my_short(a_chat, rec: dict, key: str) -> str:
@@ -6482,6 +7126,7 @@ def _my_short(a_chat, rec: dict, key: str) -> str:
     return _esc(_short_swap((p["day"], p["part"]), p["take"], p["instead"])) if p else ""
 
 
+@english
 def _swap_tail(a_chat, rec: dict) -> str:
     """'Jalpa Jhala · Wed, Dec 30 Morning → Afternoon' (two people: A ↔ B)."""
     people = _swap_people(a_chat, rec)
@@ -6492,11 +7137,13 @@ def _swap_tail(a_chat, rec: dict) -> str:
     return _esc(f"{a['name']} ↔ {b['name']} · {_short_shift(a['day'], a['part'])} ↔ {_short_shift(b['day'], b['part'])}")
 
 
+@english
 def _person_head(p: dict) -> str:
     side = SIDE_SHORT.get(p.get("side"), "")
     return f"👤 {_esc(p['name'])}" + (f" · {side}" if side else "")
 
 
+@english
 def _post_body(a_chat, rec: dict) -> str:
     people = _swap_people(a_chat, rec)
     lines = ["They are swapping with each other."] if len(people) > 1 else []
@@ -6512,6 +7159,7 @@ def _undo_open(rec: dict) -> bool:
             and at is not None and _utcnow() - at <= UNDO_TAP_WINDOW)
 
 
+@english
 def _post_render(a_chat, aid, rec: dict):
     """(text, buttons) of a swap's post in the coordinators' group, from its
     saved state alone."""
@@ -6591,6 +7239,7 @@ def _swap_appr(req: dict):
     return owner, aid, appr, key
 
 
+@english
 def _marked_line(status: str, shift: str) -> str:
     if status == "Applied":
         return f"🔴 {shift} was marked off automatically."
@@ -6599,6 +7248,7 @@ def _marked_line(status: str, shift: str) -> str:
     return f"⚠️ {shift} was NOT marked off. Please mark it by hand."
 
 
+@english
 def _todo_text(a_chat, rec: dict) -> str:
     people = _swap_people(a_chat, rec)
     forms = rec.get("forms") or {}
@@ -6619,6 +7269,7 @@ def _todo_text(a_chat, rec: dict) -> str:
     return "\n".join(lines)
 
 
+@english
 def _slot_render(a_chat, aid, rec: dict, slot: str):
     """(text, buttons) of a swap's TO DO reply: 'todo' = add to the schedule,
     'undo' = put the schedule back."""
@@ -6651,6 +7302,7 @@ def _slot_open(a_chat, aid, rec: dict, slot: str, lines=None) -> None:
         _group_outbox.append((g, "", None, {"aid": aid, "slot": slot, "reply_to": m}))
 
 
+@english
 def _swap_form_in(req: dict, status: str, form_shift: str = "", approved: str = "") -> bool:
     """A volunteer's form for an approved swap came back. Caller holds
     _req_lock. False when the swap's own record is gone."""
@@ -6675,6 +7327,7 @@ def _swap_form_in(req: dict, status: str, form_shift: str = "", approved: str = 
     return True
 
 
+@english
 def _took_back_lines(head: str, status: str, shift: str, take: str, extra: str = "") -> list:
     return [x for x in (f"{head} cancelled the swap.",
                         f"🟢 Back on automatically: {shift}" if status == "Applied"
@@ -6682,6 +7335,7 @@ def _took_back_lines(head: str, status: str, shift: str, take: str, extra: str =
                         f"🔴 If you already added them to {take}, please remove them.", extra) if x]
 
 
+@english
 def _swap_took_back(target: dict, status: str, extra: str = "") -> bool:
     """A volunteer cancelled the absence of a swap whose form had gone
     through: the post says CANCELLED and the coordinators get one TO DO to
@@ -6705,6 +7359,7 @@ def _swap_took_back(target: dict, status: str, extra: str = "") -> bool:
     return True
 
 
+@english
 def _slot_done(a_chat, aid, rec: dict, slot: str, from_user: dict, group_chat, message_id) -> str:
     """'Done' tapped under a TO DO. First tap wins."""
     first = str(from_user.get("first_name") or "").strip() or "a coordinator"
@@ -6730,8 +7385,10 @@ def _slot_done(a_chat, aid, rec: dict, slot: str, from_user: dict, group_chat, m
     if slot == "todo":
         for p in people:
             if p["key"] in forms and p["chat"] in users:
-                _queue_message(p["chat"], f"✅ Your new shift is confirmed: <b>{_esc(_take_text(p))}</b>. See you then!",
-                               kb([[_MENU_BTN]]))
+                day, part = p["take"]
+                _queue_say(p["chat"], _L(N("✅ Your new shift is confirmed: <b>{shift}</b>. See you then!"),
+                                         shift=_L_esc(_L_shift(day, part) if day and part else str(p.get("instead") or ""))),
+                           _L_MENU_ROW)
         _flush_group_outbox()
         return "Done. The volunteer was told the new shift is confirmed."
     return "Done. Thank you."
@@ -6744,6 +7401,7 @@ def _same_tapper(rec: dict, from_user: dict) -> bool:
     return from_user.get("id") is None and who == rec.get("by")
 
 
+@english
 def _undo_tap(a_chat, aid, rec: dict, from_user: dict, group_chat, message_id) -> str:
     """'Undo my tap': within 10 minutes, by the coordinator who tapped, and
     only while no form was sent. The post goes back to NEEDS YOUR ANSWER and
@@ -6786,9 +7444,9 @@ def _undo_tap(a_chat, aid, rec: dict, from_user: dict, group_chat, message_id) -
         if p["chat"] not in users:
             continue
         stop = f"swstop:swdrop:{aid}" if p["key"] == "a" else f"swstop:trade:out:{rec.get('trade')}"
-        _queue_message(p["chat"], "↩️ Sorry, that was tapped by mistake. Your swap is waiting for a coordinator again."
-                                  + (" Please do not send the form yet." if was == "approved" else ""),
-                       kb([[(SWAP_CANCEL, stop)], [_MENU_BTN]]))
+        _queue_say(p["chat"], [_L(N("↩️ Sorry, that was tapped by mistake. Your swap is waiting for a coordinator again."))]
+                   + ([" ", _L(N("Please do not send the form yet."))] if was == "approved" else []),
+                   [[[_L(SWAP_CANCEL), stop]]] + _L_MENU_ROW)
     _flush_group_outbox()
     return "Undone. This swap needs an answer again."
 
@@ -6797,7 +7455,7 @@ def swap_stop_ask(chat_id, u, value) -> None:
     """'❌ Cancel this swap' always asks first. value is the button that does
     it (swdrop / swcancel / trade:cancel / trade:out), or 'keep'."""
     if value == "keep":
-        send_message(chat_id, "OK, your swap is kept. Nothing was changed.", kb([[_MENU_BTN]]))
+        send_message(chat_id, T("OK, your swap is kept. Nothing was changed."), kb([[_menu_btn()]]))
         if str(u.get("step") or "").startswith("swap_"):
             _swap_reask(chat_id, u)
         else:
@@ -6822,12 +7480,13 @@ def swap_stop_ask(chat_id, u, value) -> None:
         else:
             kind = ""
     if not kind:
-        _say_then_menu(chat_id, u, _STALE_BUTTON)
+        _say_then_menu(chat_id, u, T_dyn(_STALE_BUTTON))
         return
-    send_message(chat_id, "<b>Cancel this swap?</b>" + (f"\n{what}" if what else ""),
-                 kb([[("❌ Yes, cancel it", value), ("No, keep it", "swstop:keep")]]))
+    send_message(chat_id, T("<b>Cancel this swap?</b>") + (f"\n{what}" if what else ""),
+                 kb([[(T("❌ Yes, cancel it"), value), (T("No, keep it"), "swstop:keep")]]))
 
 
+@english
 def _todo_line(group, msg_id, tail: str, at_text, since: bool = False) -> str:
     """One line of the list of open items: a link to the post (supergroups),
     else the time it was posted. since adds '· waiting since <day>'."""
@@ -6865,6 +7524,7 @@ def _open_items(group) -> tuple:
     return tuple(sorted(box, key=lambda x: x[0]) for box in (wait, add, undo))
 
 
+@english
 def todo_message(group, kind: str = "todo") -> str:
     """ONE message with everything that still needs a coordinator.
     kind: 'todo' (asked for), 'reminder' (3 hours without an answer) or
@@ -6894,6 +7554,7 @@ def todo_message(group, kind: str = "todo") -> str:
     return "\n".join(out)
 
 
+@english
 def handle_group_text(chat_id, text) -> bool:
     """Text typed in a group. Only the list of open items is answered, and
     only in a coordinators' group; everything else is ignored silently."""
@@ -6904,6 +7565,7 @@ def handle_group_text(chat_id, text) -> bool:
     return True
 
 
+@english
 def coord_tick() -> bool:
     """The cheap periodic check (once a minute): take away an Undo button
     after 10 minutes, the TO DO of a two-person swap with one form missing,
@@ -6958,7 +7620,9 @@ def coord_tick() -> bool:
     for a_chat, aid, rec in refresh:
         _refresh_post(a_chat, aid, rec)
     for chat, first, url, aid in nudges:
-        send_message(chat, f"{_esc(first)} has sent their form. Yours is still waiting. 👉", _form_markup(url, aid))
+        with use_lang(lang_for(chat)):
+            send_message(chat, T("{name} has sent their form. Yours is still waiting. 👉", name=_esc(first)),
+                         _form_markup(url, aid))
     for group in sorted(groups, key=str):
         if quiet:
             break
@@ -7007,6 +7671,193 @@ def coord_loop() -> None:
 # --------------------------------------------------------------------------
 
 
+# ---- language (GUJARATI_ENABLED=1) ----------------------------------------
+# A volunteer's language is u["lang"] ("en" when missing). It can be changed
+# at any moment: the 🌐 button (menu, first sign-up screen, My details),
+# /language, /gujarati, /english, or the typed words English / Gujarati /
+# ગુજરાતી / અંગ્રેજી. Changing it never changes anything else: the question
+# they are on is sent again in the new language (resend_current).
+
+
+def _typed_cancel(text) -> bool:
+    """'cancel' typed during a profile change, or the ❌ Cancel key of the
+    phone keyboard (which sends its label, in either language)."""
+    def letters(s):
+        return "".join(ch for ch in str(s or "").lower() if ch.isalpha())
+    got = letters(text)
+    label = letters(i18n.GU.get(CANCEL_TEXT) or "")
+    return got == "cancel" or letters(to_latin(text)) == "cancel" or bool(label and got == label)
+
+
+def ask_language(chat_id) -> None:
+    """/language: both languages, each named in its own script."""
+    send_message(chat_id, i18n.LANG_PROMPT,
+                 kb([[(i18n.LANG_NAMES["en"], "lang:en"), (i18n.LANG_NAMES["gu"], "lang:gu")]]))
+
+
+def _lang_twin(u: dict, message_id):
+    """After a language switch the question is on screen twice (old language
+    and new). Both are 'the newest question': a tap on the older copy is
+    treated as a tap on the newer one. Only while that copy is still the
+    newest question / calendar."""
+    tw = u.get("_tw")
+    if not isinstance(tw, dict) or message_id is None:
+        return message_id
+    for key in ("cal", "q"):
+        chain = tw.get(key)
+        if (isinstance(chain, dict) and chain.get("cur") is not None and chain.get("cur") == u.get("_" + key)
+                and message_id in (chain.get("ids") or [])):
+            return chain["cur"]
+    return message_id
+
+
+def set_lang(chat_id, u: dict, code: str, from_user=None) -> None:
+    """Switch this volunteer's language and show the screen they are on once
+    more. Nothing else changes: no answer, no step, no request."""
+    u["lang"] = code if code in i18n.LANGS else "en"
+    u["_at"] = _utcnow().isoformat(timespec="seconds")  # the question was just asked again: it is not "old"
+    before = {"q": u.get("_q"), "cal": u.get("_cal")}
+    with use_lang(lang_for(chat_id)):
+        resend_current(chat_id, u, from_user)
+    old_tw = u.get("_tw") if isinstance(u.get("_tw"), dict) else {}
+    tw = {}
+    for key in ("q", "cal"):
+        was, cur = before[key], u.get("_" + key)
+        chain = old_tw.get(key) if isinstance(old_tw.get(key), dict) else {}
+        if was is None or was == cur:
+            if chain.get("cur") == cur and cur is not None:
+                tw[key] = chain  # this question was not sent again: its older copies stay valid
+            continue
+        ids = list(chain.get("ids") or []) if chain.get("cur") == was else []
+        tw[key] = {"ids": (ids + [was])[-6:], "cur": cur}
+    if tw:
+        u["_tw"] = tw
+    else:
+        u.pop("_tw", None)
+
+
+def resend_current(chat_id, u=None, from_user=None) -> None:
+    """Send the question or screen the volunteer is on once more, worded in
+    the current language (use_lang). Changes nothing they did: same step,
+    same answers, no new request. With no question open: the menu."""
+    u = u if u is not None else get_user(chat_id)
+    step = u.get("step")
+    if not has_profile(u) or "_np" in u or step in SIGNUP_STEPS:
+        resume_signup(chat_id, u, from_user)
+        return
+    try:
+        if _resend_step(chat_id, u, step):
+            return
+    except (KeyError, ValueError, TypeError):
+        logger.exception("Could not show the current question again; showing the menu")
+    ask_entry_choice(chat_id)
+
+
+def _resend_step(chat_id, u: dict, step) -> bool:
+    """The screen of one step, from the saved state alone. False: no question
+    is open (the caller shows the menu)."""
+    a = u.get("answers") if isinstance(u.get("answers"), dict) else {}
+    today = _today()
+    start = _range_start(u)
+
+    def cal(min_date=None):
+        year, month = u.get("cal_year"), u.get("cal_month")
+        if not (isinstance(year, int) and isinstance(month, int) and 1 <= month <= 12):
+            year, month = today.year, today.month
+        return _cal_kb(year, month, min_date=min_date)
+
+    td = u.get("_td") if isinstance(u.get("_td"), dict) else None
+    if td and td.get("step") == step and td.get("first"):
+        send_message(chat_id, *_typed_screen(td))  # "Is that right?" after a typed date
+    elif step in _CAL_STEPS and u.get("_far"):
+        send_message(chat_id, *_far_screen(datetime.date.fromisoformat(u["_far"])))
+    elif step == "sickday":
+        send_message(chat_id, *_sick_day_screen())
+    elif step == "sickpart":
+        ask_today_part(chat_id)
+    elif step == "part_of_day":
+        ask_part_of_day(chat_id)
+    elif step == "time_text":
+        ask_time_text(chat_id)
+    elif step == "reason":
+        ask_reason(chat_id)
+    elif step == "days":
+        ask_cancel_start(chat_id)
+    elif step == "single_day":
+        send_message(chat_id, _single_day_text(u), cal())
+    elif step == "first_day":
+        send_message(chat_id, (T_dyn(_STEP2_OF_2) + "\n" if a.get("_step2") else "") + _first_day_text(u), cal())
+    elif step == "range" and start is not None:
+        send_message(chat_id, *_range_screen(start))
+    elif step == "last_day" and start is not None:
+        send_message(chat_id, _last_day_text(start), cal(min_date=start))
+    elif step in ("early", "early_day") and u.get("_early"):
+        rec = next((r for r in u.get("requests") or [] if r.get("ref") == u["_early"]), None)
+        first, last = _rec_dates(rec or {})
+        if first is None:
+            return False
+        first = max(first, today)
+        if step == "early":
+            send_message(chat_id, *_early_screen(first, last))
+        else:
+            send_message(chat_id, T("Tap the first day you <b>can come</b>:"), cal(min_date=first))
+    elif step == "confirm":
+        if not _answers_ok(u):
+            return False
+        if u.get("mode") == "B":
+            send_message(chat_id, summary_text(u),
+                         kb([[(T("Submit"), "confirm:yes"), (T("Start over"), "confirm:no")]]))
+            return True
+        ref = u.get("_last_ref")
+        last = next((r for r in u.get("requests") or [] if ref and r.get("ref") == ref), None)
+        if tracking_enabled() and (last is None or last.get("status") != "opened"):
+            return False  # that form already went through (or is gone): nothing is open
+        send_message(chat_id, *_confirm_screen(u, ref))  # the same request and the same link, never a second one
+    elif step == "mine":
+        show_my_absences(chat_id, u)
+    elif step == "cancel_pick":
+        recs = [r for r in active_shifts(u) if _waiting_back(u, r) is None]
+        if len(recs) < 2:
+            return False
+        send_message(chat_id, *_cancel_pick_screen(recs))
+    elif str(step or "").startswith("swap_") and SWAP_ENABLED:
+        return _swap_reask(chat_id, u, keep_month=True)
+    elif step == "trade_answer" and u.get("_trade") and SWAP_ENABLED:
+        show_trade_offer(chat_id, u, u["_trade"])  # the other volunteer's Yes / No question
+    elif step == "profile_view":
+        show_profile(chat_id, u)
+    else:
+        return False
+    return True
+
+
+def _lang_update(update: dict, chat_id) -> bool:
+    """A language button, /language, /gujarati, /english or a typed language
+    word. Handled before everything else (no expiry, no old-button rule, no
+    reset). True when the update was one of those."""
+    cq = update.get("callback_query")
+    if cq is not None:
+        data = cq.get("data", "")
+        if not data.startswith("lang:") or data[5:] not in i18n.LANGS:
+            return False
+        u = get_user(chat_id)
+        answer_callback(cq["id"])
+        if not is_double_tap(chat_id, cq["message"].get("message_id"), data):
+            set_lang(chat_id, u, data[5:], cq.get("from", {}))
+        return True
+    message = update.get("message") or {}
+    what = i18n.typed_lang(message.get("text")) if isinstance(message.get("text"), str) else None
+    if what is None:
+        return False
+    u = get_user(chat_id)
+    if what == "ask":
+        with use_lang(lang_for(chat_id)):
+            ask_language(chat_id)
+    else:
+        set_lang(chat_id, u, what, message.get("from", {}))
+    return True
+
+
 def handle_command(chat_id, u, text, from_user):
     parts = text.split()
     cmd = parts[0].lower().split("@")[0]
@@ -7033,7 +7884,7 @@ def handle_command(chat_id, u, text, from_user):
         if not has_profile(u) and (not found or not _trade_open(found[2]) or not found[2].get("want_day")):
             # A dead link: say so now, not after phone, side and name.
             u.pop("_pending_trade", None)
-            resume_signup(chat_id, u, from_user, "That swap request is no longer open.\n")
+            resume_signup(chat_id, u, from_user, T("That swap is no longer open.") + "\n")  # (final review: never the word "request")
             return True
     if cmd in ("/start", "/absence", "/trade", "/switch"):  # /switch (direct submit) is retired: just the menu
         if "_np" in u:
@@ -7067,14 +7918,14 @@ def handle_text(chat_id, u, text, from_user):
             return
     step = u.get("step")
 
-    if "_np" in u and "".join(ch for ch in text.lower() if ch.isalpha()) == "cancel":
+    if "_np" in u and _typed_cancel(text):
         cancel_profile_change(chat_id, u)
         return
     if step in ("full_name", "first_name_typed"):
         trouble = _name_trouble(text)
         first, last = ("", "") if trouble else split_full_name(text)
-        if trouble == "long":
-            ask_full_name(chat_id, u, NAME_TOO_LONG)
+        if trouble in _NAME_NOTES:
+            ask_full_name(chat_id, u, T_dyn(_NAME_NOTES[trouble]))
         elif not first or _too_short(first) or (last and _too_short(last)):
             ask_full_name(chat_id, u)
         elif last:
@@ -7082,7 +7933,7 @@ def handle_text(chat_id, u, text, from_user):
         else:
             u["_guess_first"] = first
             u["step"] = "last_name_typed"
-            send_message(chat_id, f"Thanks, {html.escape(first, quote=False)}. And your <b>last name</b>?",
+            send_message(chat_id, T("Thanks, {first}. And your <b>last name</b>?", first=html.escape(first, quote=False)) + _name_hint(),
                          _signup_kb(u, []))
         return
     if step in ("last_name_typed", "last_name_only"):
@@ -7091,8 +7942,8 @@ def handle_text(chat_id, u, text, from_user):
         last = "" if trouble else last_name_from(text, first)
         if not first:
             ask_full_name(chat_id, u)
-        elif trouble == "long":
-            ask_last_name_typed(chat_id, u, first, NAME_TOO_LONG)
+        elif trouble in _NAME_NOTES:
+            ask_last_name_typed(chat_id, u, first, T_dyn(_NAME_NOTES[trouble]))
         elif not last or _too_short(last) or last.casefold() == first.casefold():
             # 'yes', 'H', '123', or the first name again: not a last name.
             ask_last_name_typed(chat_id, u, first)
@@ -7118,7 +7969,7 @@ def handle_text(chat_id, u, text, from_user):
         if first and last and not same and not _too_short(first) and not _too_short(last):
             ask_name_check(chat_id, u, first, last)
         else:
-            hint = NAME_TOO_LONG if trouble == "long" else "Please tap ✅ Yes or ✏️ No."
+            hint = T_dyn(_NAME_NOTES[trouble]) if trouble in _NAME_NOTES else T("Please tap ✅ Yes or ✏️ No.")
             resume_signup(chat_id, u, from_user, hint)
         return
     if step == "phone":
@@ -7129,7 +7980,7 @@ def handle_text(chat_id, u, text, from_user):
             u["_guess_phone"] = phone
             ask_phone_check(chat_id, u)
         else:
-            send_message(chat_id, PHONE_HELP, _phone_kb(u))
+            send_message(chat_id, T_dyn(PHONE_HELP), _phone_kb(u))
         return
     if step == "phone_check":
         phone = _typed_phone(text)
@@ -7141,7 +7992,7 @@ def handle_text(chat_id, u, text, from_user):
             u["_guess_phone"] = phone
             ask_phone_check(chat_id, u)
         else:
-            resume_signup(chat_id, u, from_user, "Please tap ✅ Yes or ✏️ No.")
+            resume_signup(chat_id, u, from_user, T("Please tap ✅ Yes or ✏️ No."))
         return
     if step == "profile_view":
         if typed_yes(text):
@@ -7157,7 +8008,7 @@ def handle_text(chat_id, u, text, from_user):
         typed = _parse_mdy(text.strip())
         if typed is None or typed < _today() or (step == "last_day" and _range_start(u) and typed < _range_start(u)):
             # "ok", "saturday", a past date: don't save it as the date.
-            send_message(chat_id, "Please <b>tap a date</b> on the calendar above.", kb([[("🏠 Menu", "latest:menu:")]]))
+            send_message(chat_id, T_dyn(TAP_CALENDAR), kb([[(T("🏠 Menu"), "latest:menu:")]]))
             return
         text = _fmt_date(typed)
     if step == "single_day":
@@ -7199,10 +8050,10 @@ def handle_text(chat_id, u, text, from_user):
         if side:
             handle_callback(chat_id, u, "side:" + side, from_user)
         else:
-            ask_side(chat_id, "Please tap one of the two buttons.")
+            ask_side(chat_id, T("Please tap one of the two buttons."))
         return
     if step in ("sickday", "sickpart", "part_of_day"):
-        send_message(chat_id, "Please <b>tap one of the buttons</b> above.", kb([[("🏠 Menu", "latest:menu:")]]))
+        send_message(chat_id, T_dyn(TAP_BUTTONS), kb([[(T("🏠 Menu"), "latest:menu:")]]))
         return
 
     # No step in progress -- treat any message as "let's start." First check
@@ -7218,7 +8069,7 @@ def handle_text(chat_id, u, text, from_user):
                 "one_or_multiple": "Just one day",
                 "single_day": _fmt_date(quick_day),
                 "part_of_day": PART_LABELS["full"],
-                "reason": "Sick" if "sick" in text.lower() else "",
+                "reason": "Sick" if "sick" in to_latin(text).lower() else "",
             }
             u.pop("_range_start", None)
             u["step"] = "confirm"
@@ -7247,11 +8098,11 @@ def handle_contact(chat_id, u, contact, from_user=None, repeat=False):
         # sender's own id).
         if u.get("step") not in SIGNUP_STEPS:
             u["step"] = "phone"
-        send_message(chat_id, "Please share your own number with the button below.", _phone_kb(u))
+        send_message(chat_id, T("Please share your own number with the button below."), _phone_kb(u))
         return
-    phone = "".join(ch for ch in str(contact.get("phone_number") or "") if ch.isdigit())
+    phone = "".join(ch for ch in i18n.gu_digits(contact.get("phone_number")) if ch.isdigit())
     if len(phone) < 7:
-        resume_signup(chat_id, u, from_user, "Please use the buttons, or type your answer.")
+        resume_signup(chat_id, u, from_user, T("Please use the buttons, or type your answer."))
         return
     now = time.monotonic()
     again = (repeat and _draft(u).get("phone") == phone and u.get("step") == "side"
@@ -7268,7 +8119,7 @@ def handle_callback(chat_id, u, data, from_user, message_id=None):
     # ONE guard for every old button: nothing but sign-up works without a
     # complete profile, and nothing is stored.
     if kind == "appr":
-        send_message(chat_id, "Only the coordinators' group can answer this.",
+        send_message(chat_id, T("Only the coordinators' group can answer this."),
                      _menu_kb() if has_profile(u) else None)
         if not has_profile(u):
             resume_signup(chat_id, u, from_user)
@@ -7305,7 +8156,7 @@ def handle_callback(chat_id, u, data, from_user, message_id=None):
         else:
             u.pop("_guess_phone", None)
             u["step"] = "phone"
-            send_message(chat_id, PHONE_HELP, _phone_kb(u))
+            send_message(chat_id, T_dyn(PHONE_HELP), _phone_kb(u))
         return
 
     if kind == "name":
@@ -7327,9 +8178,9 @@ def handle_callback(chat_id, u, data, from_user, message_id=None):
                 u["last_name"] = last
                 reset_answers(u)
                 if was_new:
-                    u["_hello"] = f"You're all set, {html.escape(first, quote=False)}. 🙏\n"
+                    u["_hello"] = T("You're all set, {first}. 🙏", first=html.escape(first, quote=False)) + "\n"
                 elif np is not None:
-                    u["_hello"] = "Your details are updated. 🙏\n"
+                    u["_hello"] = T("Your details are updated. 🙏") + "\n"
                 ask_entry_choice(chat_id)
             elif first:
                 # Belt and braces: never accept a half-empty name guess even
@@ -7462,7 +8313,8 @@ def handle_callback(chat_id, u, data, from_user, message_id=None):
             if step == "single_day":
                 u["answers"]["single_day"] = _fmt_date(picked)
                 if message_id:
-                    edit_message(chat_id, message_id, f"📅 {'Coming' if u.get('_cancel') else 'Away'} on <b>{_nice(picked)}</b>")
+                    edit_message(chat_id, message_id, T("📅 Coming on <b>{day}</b>", day=_nice(picked)) if u.get('_cancel')
+                                 else T("📅 Away on <b>{day}</b>", day=_nice(picked)))
                 after_single_day(chat_id, u)
                 return
             if step == "first_day":
@@ -7477,7 +8329,7 @@ def handle_callback(chat_id, u, data, from_user, message_id=None):
                     edit_message(
                         chat_id,
                         message_id,
-                        f"First day: <b>{_nice(picked)}</b>\nNow tap your last day:",
+                        T("First day: <b>{day}</b>\nNow tap your last day:", day=_nice(picked)),
                         build_calendar_kb(picked.year, picked.month, min_date=picked),
                     )
                 else:
@@ -7491,7 +8343,8 @@ def handle_callback(chat_id, u, data, from_user, message_id=None):
                 u["answers"]["part_of_day"] = ""
                 if message_id:
                     label = _nice_range(start, picked) if start else _nice(picked)
-                    edit_message(chat_id, message_id, f"📅 {'Coming' if u.get('_cancel') else 'Away'} <b>{label}</b>")
+                    edit_message(chat_id, message_id, T("📅 Coming <b>{dates}</b>", dates=label) if u.get('_cancel')
+                                 else T("📅 Away <b>{dates}</b>", dates=label))
                 u.pop("_range_start", None)
                 after_dates(chat_id, u)
                 return
@@ -7624,7 +8477,8 @@ def _collapse_tapped(chat_id, cq: dict) -> None:
         if not text or not label:
             edit_markup(chat_id, message_id, {"inline_keyboard": []})
             return
-        edit_message(chat_id, message_id, f"{html.escape(text, quote=False)}\nYou chose: <b>{html.escape(label, quote=False)}</b>")
+        edit_message(chat_id, message_id, T("{question}\nYou chose: <b>{choice}</b>", question=html.escape(text, quote=False),
+                                            choice=html.escape(label, quote=False)))
     except Exception:  # never let tidying break the conversation
         logging.exception("collapse failed")
 
@@ -7655,6 +8509,23 @@ def is_double_tap(chat_id, message_id, data) -> bool:
 
 
 def _dispatch_update(update: dict):
+    """One update, worded for whoever it comes from: a volunteer's private
+    chat in that volunteer's language, a group in English. Messages this
+    update causes for OTHER people are worded for them where they are built
+    (use_lang(lang_for(recipient)))."""
+    holder = update.get("callback_query") or update.get("message")
+    msg = (holder.get("message") if "callback_query" in update else holder) if isinstance(holder, dict) else None
+    chat = msg.get("chat") if isinstance(msg, dict) else None
+    if not isinstance(chat, dict) or (chat.get("type") or "private") != "private":
+        with use_lang("en"):
+            return _dispatch_inner(update)
+    if GUJARATI_ENABLED and _lang_update(update, chat.get("id")):
+        return None
+    with use_lang(lang_for(chat.get("id"))):
+        return _dispatch_inner(update)
+
+
+def _dispatch_inner(update: dict):
     if "callback_query" in update:
         cq = update["callback_query"]
         chat_id = cq["message"]["chat"]["id"]
@@ -7687,7 +8558,7 @@ def _dispatch_update(update: dict):
             logger.exception("Stale or unexpected button; back to the menu")
             if has_profile(u):
                 reset_answers(u)
-                send_message(chat_id, "That button is from an earlier step.")
+                send_message(chat_id, T_dyn(NOTE_STALE))
                 ask_entry_choice(chat_id)
             else:
                 u["step"] = "phone"
@@ -8024,6 +8895,7 @@ def _post_to_group(group, text, markup):  # noqa: F811 -- wraps the function of 
 _approval_tap_plain = handle_approval_tap
 
 
+@english
 def handle_approval_tap(group_chat, message_id, data, from_user):  # noqa: F811 -- wraps the one above
     """The coordinator's tap is on disk before it is acted on, and the note is
     removed when everything it causes has been sent."""
@@ -8087,6 +8959,7 @@ def _repair_after_load() -> None:
                         t["aid"] = aid
 
 
+@english
 def resume_after_restart() -> int:
     """Finish what was saved but not finished when the process died:
     - a swap that was stored but whose post to the coordinators is not known
@@ -8156,6 +9029,8 @@ def _resume_loop() -> None:
 
 
 def startup_warnings() -> None:
+    for line in i18n.selfcheck():  # the translation file: missing, damaged, texts that cannot be used
+        logger.warning("Gujarati: %s", line)
     if FLOW_RESULT_RSS and not FLOW_RESULT_SECRET:
         logger.warning("FLOW_RESULT_SECRET is not set: the result endpoint %s is OPEN to anyone who knows the address", RSS_PATH)
 
