@@ -9569,11 +9569,11 @@ def group_startup() -> None:
     try:
         for group in sorted(_coord_groups(), key=str):
             if not str(group).startswith("-100"):
-                logger.error("The coordinators' group %s is a BASIC group: Telegram will give it a new id the first time a "
+                logger.warning("The coordinators' group %s is a BASIC group: Telegram will give it a new id the first time a "
                              "group setting is changed. Upgrade it on purpose and set SWAP_APPROVAL_CHAT (see DEPLOY_NOTES 7).", group)
-                _alert_owner("group-basic", "The coordinators' group is still a basic group. Telegram will change its id the "
-                                            "first time a group setting is changed; the bot follows, but please upgrade it on "
-                                            "purpose (Group > Edit > Chat history for new members > Visible) and send /chatid.")
+                _alert_owner("group-basic", "The approvals group works, nothing to do today. Before real coordinators use it: "
+                                            "open the group > Edit > Chat history for new members > Visible, then send /chatid "
+                                            "there. (Telegram changes a group's id once; better now than later.)")
         register_group_commands()
     except Exception:  # noqa: BLE001
         logger.exception("The group's start-up check failed")
@@ -11362,8 +11362,9 @@ def _fc_due(rec: dict, now, quiet: bool) -> "str | None":
     close_at = created + FORM_CLOSE_AFTER
     if start is not None:
         close_at = min(close_at, max(start, created + FORM_CLOSE_MIN))
-    if now - created > FORM_LEGACY and not fc:
-        return "drop"
+    since = _when(_ops.get("fc_since"))
+    if not fc and (now - created > FORM_LEGACY or (since is not None and created < since)):
+        return "drop"  # shown by a build without the clock: closed quietly, no message to anybody
     if now >= close_at:
         return None if quiet else "close"
     asked = _when(fc.get("asked"))
@@ -12225,6 +12226,7 @@ def _owner_chats_env() -> list:
     return out[:2]
 
 
+OWNER_ONLY = "🔒 Only you see this"  # first line of every owner message: it shares the chat with the volunteer screens
 OWNER_ALERT_CHATS = _owner_chats_env()  # the owner's private chat id and/or a small "bot health" group
 OWNER_BACKUP_TO_CHAT = os.environ.get("OWNER_BACKUP_TO_CHAT", "").strip() == "1"
 OWNER_ALERT_EVERY = datetime.timedelta(hours=6)   # the same key is not sent again sooner
@@ -12294,7 +12296,7 @@ def _ops_load() -> None:
         _ops["queue"] = [i for i in data.get("queue") or [] if isinstance(i, dict) and isinstance(i.get("text"), str)][-OWNER_QUEUE_MAX:] if isinstance(data.get("queue"), list) else []
         _ops["results"] = {str(k): int(v) for k, v in (data.get("results") or {}).items() if isinstance(v, int)} if isinstance(data.get("results"), dict) else {}
         _ops["starts"] = [s for s in data.get("starts") or [] if isinstance(s, str)][-20:] if isinstance(data.get("starts"), list) else []
-        for key in ("last_result", "hb_day"):
+        for key in ("last_result", "hb_day", "fc_since"):
             _ops[key] = data.get(key) if isinstance(data.get(key), str) else ""
 
 
@@ -12386,7 +12388,7 @@ def owner_flush() -> int:
                     continue
                 _owner_tls.sending = True
                 try:
-                    result = call("sendMessage", {"chat_id": chat, "text": label + item["text"], "disable_web_page_preview": True})
+                    result = call("sendMessage", {"chat_id": chat, "text": f"{label}{OWNER_ONLY}\n{item['text']}", "disable_web_page_preview": True})
                 except Exception:  # noqa: BLE001
                     result = {}
                 finally:
@@ -13310,8 +13312,8 @@ def ops_start() -> None:
                     "restarted. Look at the Railway deployment log.")
     with _lock:
         n = sum(1 for u in users.values() if isinstance(u, dict) and has_profile(u))
-    if OWNER_ALERT_CHATS:
-        _owner_enqueue(f"started:{BUILD_ID}", f"ℹ️ Bot started · build {BUILD_ID} · {n} volunteers loaded · Python {sys.version.split()[0]}")
+    with _ops_lock:  # forms opened before the first start of a build with the form clock: nobody is messaged about those
+        _ops["fc_since"] = _ops.get("fc_since") or now.isoformat(timespec="seconds")
     _ops_save()
     logger.info("Build %s, Python %s, %d volunteer(s), data folder %s", BUILD_ID, sys.version.split()[0], n, os.path.dirname(STATE_FILE))
     threading.Thread(target=ops_loop, daemon=True, name="ops").start()
