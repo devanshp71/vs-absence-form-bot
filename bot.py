@@ -99,15 +99,40 @@ import re
 import secrets
 import threading
 import time
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-logging.basicConfig(
-    format="%(asctime)s - %(levelname)s - %(message)s",
-    level=logging.INFO,
-)
+# r5 ops (O8): the host shows everything written to stderr as an error (red).
+# INFO and WARNING go to stdout, ERROR and above to stderr, and every event is
+# ONE line (a traceback is joined with " | ").
+import sys
+
+
+class _OneLine(logging.Formatter):
+    def format(self, record):
+        return " | ".join(part.strip() for part in super().format(record).splitlines() if part.strip())
+
+
+def _setup_logging() -> None:
+    fmt = _OneLine("%(asctime)s - %(levelname)s - %(message)s")
+    out = logging.StreamHandler(sys.stdout)
+    out.setLevel(logging.INFO)
+    out.addFilter(lambda record: record.levelno < logging.ERROR)
+    err = logging.StreamHandler(sys.stderr)
+    err.setLevel(logging.ERROR)
+    for handler in (out, err):
+        handler.setFormatter(fmt)
+    root = logging.getLogger()
+    if not root.handlers:  # (as basicConfig: an embedding program's own handlers are left alone)
+        root.addHandler(out)
+        root.addHandler(err)
+    root.setLevel(logging.INFO)
+
+
+_setup_logging()
 logger = logging.getLogger("vs-absence-bot-v2")
 
 # Second language (Gujarati). T("English text", name=...) answers in the
@@ -216,6 +241,7 @@ RESULT_PATH = "/flow-result"
 # of FLOW_RESULT_SECRET; the reference code in the URL is the capability.
 FLOW_RESULT_RSS = os.environ.get("FLOW_RESULT_RSS", "").strip() == "1"
 RSS_PATH = "/flow-result-rss"
+HEALTH_PATH = "/health"
 _RSS_REF_RE = re.compile(r"^[A-Za-z0-9_-]{6,40}$")
 _RSS_STATUSES = ("Applied", "NeedsReview", "Pending")
 _RSS_KINDS = ("absence", "back_in")
@@ -537,9 +563,10 @@ def load_users() -> None:
         except Exception as exc:  # noqa: BLE001
             logger.error("Failed to load %s: %s", recovery, type(exc).__name__)
     data = data if isinstance(data, dict) else {}
+    _coord_adopt(data.get(_COORD_KEY))  # r5 group: group ids that changed, open TO DOs of the group
     loaded, aside = {}, {}
     for k, v in data.items():
-        if k == _OUTBOX_KEY:
+        if k in (_OUTBOX_KEY, _COORD_KEY):
             continue
         try:
             chat_id = int(k)
@@ -604,6 +631,8 @@ def _write_state() -> bool:
                         # Notes that could not be delivered yet. A reserved key of the
                         # FILE only: it is never put into `users`.
                         data[_OUTBOX_KEY] = list(_group_pending)
+                    if any(_coord.values()):
+                        data[_COORD_KEY] = _coord  # r5 group (a reserved key of the FILE, like the queue)
                     snapshot = json.dumps(data)
                     meta = json.dumps({"updates": list(_seen_updates)})
                 break
@@ -690,7 +719,7 @@ _ref_index: dict = {}
 # delivered: kept, saved with the state file, and sent again later.
 _OUTBOX_KEY = "_outbox"
 _group_pending: list = []
-OUTBOX_MAX = 50
+OUTBOX_MAX = 300  # (was 50 while only swap notices waited here; since the open items a refused result waits here too)
 OUTBOX_KEEP = datetime.timedelta(days=7)
 # Trade code -> chat id of the volunteer who offered it (rebuilt on load).
 _trade_index: dict = {}
@@ -990,28 +1019,93 @@ def call(method: str, payload: dict, timeout: int = 15) -> dict:
     return {}
 
 
-def ensure_webhook() -> None:
-    if not BOT_TOKEN:
-        logger.error("BOT_TOKEN is not set.")
-        return
-    if not PUBLIC_DOMAIN:
-        logger.error("No public domain -- generate one in Railway, then redeploy.")
-        return
-    wanted = f"https://{PUBLIC_DOMAIN}{URL_PATH}"
-    info = call("getWebhookInfo", {}).get("result", {})
-    if info.get("url") == wanted:
-        logger.info("Webhook already correct: %s", wanted)
-        return
+WEBHOOK_UPDATES = ["message", "callback_query", "my_chat_member"]  # every update type this build handles
+WEBHOOK_MAX_CONNECTIONS = 10
+WEBHOOK_SET_TRIES = 6
+
+
+def _webhook_wanted() -> str:
+    return f"https://{PUBLIC_DOMAIN}{URL_PATH}" if (BOT_TOKEN and PUBLIC_DOMAIN) else ""
+
+
+def set_webhook() -> bool:
+    """One setWebhook call with everything this build needs. Pending updates
+    are never dropped (drop_pending_updates is not sent)."""
+    wanted = _webhook_wanted()
+    if not wanted:
+        return False
     result = call(
         "setWebhook",
         {
             "url": wanted,
             "secret_token": SECRET_TOKEN,
-            "allowed_updates": ["message", "callback_query"],
-            "max_connections": 10,
+            "allowed_updates": list(WEBHOOK_UPDATES),
+            "max_connections": WEBHOOK_MAX_CONNECTIONS,
+            "drop_pending_updates": False,
         },
     )
-    logger.info("setWebhook -> %s", result.get("ok"))
+    ok = bool(isinstance(result, dict) and result.get("ok"))
+    logger.info("setWebhook -> %s", ok)
+    return ok
+
+
+def ensure_webhook() -> None:
+    """r5 ops (O10, a#12): the webhook is registered on EVERY start, not only
+    when the address differs -- allowed_updates and max_connections of an
+    older build would otherwise stay for ever -- and tried again when
+    Telegram cannot be reached. webhook_check() looks at it every hour."""
+    if not BOT_TOKEN:
+        logger.error("BOT_TOKEN is not set.")
+        return
+    if not PUBLIC_DOMAIN:
+        logger.error("No public domain -- generate one in Railway, then redeploy.")
+        globals().get("alert_owner", lambda *a, **k: None)(
+            "webhook-no-domain", "The bot has no public address (PUBLIC_DOMAIN / RAILWAY_PUBLIC_DOMAIN is empty), "
+            "so Telegram cannot deliver anything to it. Generate a domain in Railway and redeploy.")
+        return
+    try:
+        info = call("getWebhookInfo", {}).get("result") or {}
+        _ops_note_webhook_before(info)
+    except Exception:  # noqa: BLE001 -- only information; the registration below is what matters
+        logger.exception("Reading the webhook before registering it failed")
+    for attempt in range(WEBHOOK_SET_TRIES):
+        if set_webhook():
+            return
+        if _ops_stop.wait(min(5 * 2 ** attempt, 60)):
+            return
+    logger.error("setWebhook failed %d times; it is tried again by the hourly check", WEBHOOK_SET_TRIES)
+
+
+_CMD_MENU = N("Menu")
+_CMD_START = N("Start / show the menu")
+_CMD_LANG = N("Language / ભાષા")
+_CMD_TODO = N("What is waiting for a coordinator")
+
+
+def ensure_commands() -> int:
+    """r5 vol (reality a #7): the "/" list in the app shows exactly the
+    commands this build answers -- private chats: /start, /menu (and
+    /language when Gujarati is on), with Gujarati descriptions for phones set
+    to Gujarati; groups: /todo. setMyCommands replaces the list, so calling
+    it at every start is idempotent. Returns how many calls Telegram accepted."""
+    if not BOT_TOKEN:
+        return 0
+    done = 0
+    for lang in ("en", "gu") if GUJARATI_ENABLED else ("en",):
+        with use_lang(lang):
+            cmds = [{"command": "start", "description": T_dyn(_CMD_START)}, {"command": "menu", "description": T_dyn(_CMD_MENU)}]
+            if GUJARATI_ENABLED:
+                cmds.append({"command": "language", "description": T_dyn(_CMD_LANG)})
+        payload = {"commands": cmds, "scope": {"type": "all_private_chats"}}
+        if lang != "en":
+            payload["language_code"] = lang
+        done += 1 if call("setMyCommands", payload).get("ok") else 0
+    if SWAP_ENABLED:
+        with use_lang("en"):
+            done += 1 if call("setMyCommands", {"commands": [{"command": "todo", "description": T_dyn(_CMD_TODO)}],
+                                                "scope": {"type": "all_group_chats"}}).get("ok") else 0
+    logger.info("setMyCommands: %d call(s) accepted", done)
+    return done
 
 
 # UAT only: the test rosters cover fixed past months, and the bot never lets a
@@ -1063,33 +1157,48 @@ _next_lead: dict = {}  # chat id -> one line put on top of the next message to t
 
 
 def _lang_row(chat_id, markup):
-    """Gujarati switched on: every message with buttons in a volunteer's chat
-    offers the language switch. The 🌐 button sits right of the 🏠 Menu
-    button; a message without a Menu row gets [🏠 Menu] [🌐 …] as its last row
-    (during sign-up, where there is no menu yet: the 🌐 button alone). The
-    menu, My details and /language carry their own. The button names the
-    OTHER language of whoever reads this chat. Never in a group."""
-    if not GUJARATI_ENABLED or not (_is_chat_id(chat_id) and chat_id > 0) or not isinstance(markup, dict):
+    """Every message with buttons in a volunteer's chat ends with a 🏠 Menu
+    row, so no question is a dead end: a message without one gets [🏠 Menu]
+    as its last row (not during sign-up, where there is no menu yet; not the
+    menu itself and My details, which are the way back already).
+    Gujarati switched on: the 🌐 button sits right of the 🏠 Menu button
+    ([🏠 Menu] [🌐 …]; during sign-up the 🌐 button alone). The menu, My
+    details and /language carry their own. The button names the OTHER
+    language of whoever reads this chat. Never in a group."""
+    if not (_is_chat_id(chat_id) and chat_id > 0) or not isinstance(markup, dict):
         return markup
     rows = markup.get("inline_keyboard")
-    if not rows or any(str(b.get("callback_data") or "").startswith("lang:") for row in rows for b in row if isinstance(b, dict)):
+    if not rows:
+        return markup
+    datas = {str(b.get("callback_data") or "") for row in rows for b in row if isinstance(b, dict)}
+    if any(d.startswith("lang:") for d in datas) or (not GUJARATI_ENABLED and datas & _OWN_WAY_BACK):
         return markup
     mine = lang_for(chat_id)
-    other = "gu" if mine == "en" else "en"
-    button = {"text": "🌐 " + i18n.LANG_NAMES[other], "callback_data": f"lang:{other}"}
+    button = None
+    if GUJARATI_ENABLED:
+        other = "gu" if mine == "en" else "en"
+        button = {"text": "🌐 " + i18n.LANG_NAMES[other], "callback_data": f"lang:{other}"}
     out = [list(row) for row in rows]
     for row in reversed(out):
         b = row[0] if len(row) == 1 and isinstance(row[0], dict) else {}
         if b.get("callback_data") in _MENU_TAPS and "🏠" in str(b.get("text") or ""):
+            if button is None:
+                return markup
             row.append(button)
             return dict(markup, inline_keyboard=out)
     u = users.get(chat_id) or {}
     if has_profile(u) and not needs_last_name(u) and "_np" not in u and u.get("step") not in SIGNUP_STEPS:
         with use_lang(mine):
-            out.append([{"text": T("🏠 Menu"), "callback_data": "latest:menu:"}, button])
-    else:
+            out.append([{"text": T("🏠 Menu"), "callback_data": "latest:menu:"}] + ([button] if button else []))
+    elif button is not None:
         out.append([button])
+    else:
+        return markup
     return dict(markup, inline_keyboard=out)
+
+
+# (GUJARATI_ENABLED off) the menu itself and My details: they carry the 🌐 button when it is on
+_OWN_WAY_BACK = {"entry:sick", "profile:reset"}
 
 
 def _name_hint() -> str:
@@ -1098,28 +1207,148 @@ def _name_hint() -> str:
     return "\n" + T("Please type it in English letters, as on the schedule.") if GUJARATI_ENABLED else ""
 
 
-def send_message(chat_id, text, reply_markup=None):
+def _send_now(chat_id, text, reply_markup=None, retry=False) -> dict:
+    """sendMessage, once, now. Returns Telegram's answer ({} when it could
+    not be reached at all)."""
     lead = _next_lead.pop(chat_id, "")
     if lead:
         text = lead + text
+    reply_markup = _who_kb_gone(chat_id, reply_markup)  # swap direct: the "Choose from my contacts" key is taken away
     reply_markup = _lang_row(chat_id, reply_markup)
     payload = {"chat_id": chat_id, "text": _tag(text), "parse_mode": "HTML"}
     if reply_markup:
         payload["reply_markup"] = reply_markup
-    _note_sent(chat_id, call("sendMessage", payload), reply_markup)  # r3 vol: which message is the newest question
+    result = _gcall("sendMessage", payload)  # r5 group: a group that was upgraded is followed
+    if retry:
+        result = _send_retry(payload, result)  # r5 vol: an interactive reply gets ONE more try
+    _out_note(chat_id, result)
+    _note_sent(chat_id, result, reply_markup)  # r3 vol: which message is the newest question
+    return result if isinstance(result, dict) else {}
+
+
+# r5 vol (reality a #4): a tap makes 3-4 calls to one chat within a second, and Telegram answers a burst
+# with 429 + retry_after; a network hiccup gives no answer at all. An interactive reply used to be sent
+# once: the tapped message already read "You chose: X", the state had advanced, and no next question
+# came. Now: ONE more try (after retry_after, at most SEND_RETRY_MAX seconds; after a short pause for a
+# network error or a 5xx), and the old buttons are only taken away once the next screen is out.
+SEND_RETRY_MAX = 5.0
+SEND_RETRY_PAUSE = 1.0
+
+
+def _pause(seconds: float) -> None:
+    """Wait before the second try. Without a bot token nothing real is sent (tests): no waiting."""
+    if BOT_TOKEN:
+        time.sleep(max(0.0, min(float(seconds), max(float(SEND_RETRY_MAX), float(POST_WAIT_MAX)))))
+
+
+_out = threading.local()
+
+
+def _send_retry(payload: dict, result) -> dict:
+    why = _refusal(result)
+    if why is None or why.get("final") or why.get("blocked"):
+        return result
+    code = result.get("error_code") if isinstance(result, dict) else None
+    if isinstance(result, dict) and result and not isinstance(code, int):
+        return result  # (ok false without an error code: not something Telegram sends)
+    wait = min(max(float(why.get("delay") or 0), 0.0), SEND_RETRY_MAX) if code == 429 else SEND_RETRY_PAUSE
+    try:
+        if wait > 0:
+            _pause(wait)
+        again = _gcall("sendMessage", payload)
+    except Exception:  # noqa: BLE001
+        logger.exception("The second try of a reply failed")
+        return result
+    logger.warning("A reply was refused (HTTP %s); tried once more: %s", code, "sent" if isinstance(again, dict) and again.get("ok") else "refused again")
+    return again if isinstance(again, dict) else {}
+
+
+def _out_note(chat_id, result) -> None:
+    """While a tap is being handled: did a message to that chat go out?"""
+    box = getattr(_out, "box", None)
+    if isinstance(box, dict) and box.get("chat") == chat_id:
+        box["ok" if isinstance(result, dict) and result.get("ok") else "bad"] += 1
+
+
+def _out_edit(chat_id, message_id) -> None:
+    box = getattr(_out, "box", None)
+    if isinstance(box, dict) and box.get("chat") == chat_id:
+        box["edited"].add(message_id)
+
+
+def _tap_begin(chat_id) -> None:
+    _out.box = {"chat": chat_id, "ok": 0, "bad": 0, "edited": set()}
+
+
+def _tap_end(chat_id, cq: dict) -> None:
+    """The tap was handled: NOW the tapped message loses its buttons ("You
+    chose: ...") -- unless every message of the answer was refused (then the
+    buttons stay, so the volunteer can simply tap again), or the handler
+    rewrote the tapped message itself."""
+    box, _out.box = getattr(_out, "box", None), None
+    if not isinstance(box, dict):
+        box = {"ok": 1, "bad": 0, "edited": set()}
+    if box["bad"] and not box["ok"]:
+        logger.warning("The answer to a tap could not be sent; its buttons are kept so it can be tapped again")
+        with _tap_lock:
+            for key in [k for k in _recent_taps if k[0] == chat_id]:
+                del _recent_taps[key]  # (tapping again at once must work)
+        return
+    if (cq.get("message") or {}).get("message_id") in box["edited"]:
+        return
+    _collapse_tapped(chat_id, cq)
+
+
+_OK_LINE = N("OK.")
+
+
+def _who_kb_gone(chat_id, markup):
+    """The volunteer has left "Who are you swapping with?" and its keyboard
+    key (👥 Choose from my contacts) is still under their chat: it is taken
+    away with the next message. A message carries EITHER inline buttons OR a
+    keyboard change, so a message without buttons carries the removal itself,
+    and a message with buttons is preceded by one short line that does."""
+    u = users.get(chat_id) if _is_chat_id(chat_id) and chat_id > 0 else None
+    if not isinstance(u, dict) or not u.get("_rk") or u.get("step") == "swap_who":
+        return markup
+    if isinstance(markup, dict) and ("keyboard" in markup or "remove_keyboard" in markup):
+        u.pop("_rk", None)  # this message replaces or removes the keyboard itself
+        return markup
+    if not markup:
+        u.pop("_rk", None)
+        return remove_kb()
+    with use_lang(lang_for(chat_id)):
+        line = T_dyn(_OK_LINE)
+    result = call("sendMessage", {"chat_id": chat_id, "text": _tag(line), "parse_mode": "HTML", "reply_markup": remove_kb()})
+    if isinstance(result, dict) and result.get("ok"):
+        u.pop("_rk", None)
+    return markup
+
+
+def send_message(chat_id, text, reply_markup=None):
+    """An interactive reply (the person just tapped or typed and can do it
+    again): sent once, never queued. A message for somebody who is NOT at the
+    phone goes through _tell (kept and retried when Telegram refuses it)."""
+    _send_now(chat_id, text, reply_markup, retry=True)
 
 
 def answer_callback(callback_id, text=None):
+    """The small answer every tap gets. It is only a courtesy (it stops the
+    button's spinner): whatever goes wrong with it, the tap is still handled."""
     payload = {"callback_query_id": callback_id}
     if text:
         payload["text"] = text
-    call("answerCallbackQuery", payload)
+    try:
+        call("answerCallbackQuery", payload)
+    except Exception:  # noqa: BLE001
+        logger.exception("answerCallbackQuery failed; the tap is handled all the same")
 
 
 def edit_markup(chat_id, message_id, reply_markup):
     if any(str(b.get("callback_data") or "").startswith("cal:") for row in (reply_markup or {}).get("inline_keyboard") or []
            for b in row if isinstance(b, dict)):
         reply_markup = _lang_row(chat_id, reply_markup)  # a calendar turned to another month keeps its last row
+    _out_edit(chat_id, message_id)
     call(
         "editMessageReplyMarkup",
         {"chat_id": chat_id, "message_id": message_id, "reply_markup": reply_markup},
@@ -1135,6 +1364,7 @@ def edit_message(chat_id, message_id, text, reply_markup=None):
         "parse_mode": "HTML",
         "reply_markup": reply_markup if reply_markup is not None else {"inline_keyboard": []},
     }
+    _out_edit(chat_id, message_id)
     call("editMessageText", payload)
 
 
@@ -1194,13 +1424,49 @@ def _nice_y(d) -> str:
     return i18n.fmt_day(d, year=True) if d else ""
 
 
-def _nice_range(first, last) -> str:
-    """'Wed, Dec 30 to Thu, Dec 31'. When the two ends are in different
-    years, BOTH show the year ('Wed, Dec 30, 2026 to Sun, Jan 3, 2027')."""
+def _nice_range(first, last, button=False) -> str:
+    """'Wed, Dec 30 to Thu, Dec 31'. The year: none when both days are in the
+    current year; once, at the end, when both are in one other year ('Mon,
+    Jan 4 to Sun, Jan 10, 2027'); on BOTH ends when the range crosses New
+    Year ('Mon, Dec 28, 2026 to Sun, Jan 10, 2027').
+    button=True: as it stands on a button (an unspaced en dash, see
+    i18n.fmt_range_button); button="line": the short form inside a sentence
+    ('… – …', and a language may leave the weekday out)."""
     a, b = _as_date(first), _as_date(last)
-    if a and b and a.year != b.year:
-        return T("{from_day} to {to_day}", from_day=_nice_y(a), to_day=_nice_y(b))
-    return T("{from_day} to {to_day}", from_day=_nice(first), to_day=_nice(last))
+    if not (a and b):
+        return T("{from_day} to {to_day}", from_day=_nice(first), to_day=_nice(last))
+    year_a = a.year != b.year
+    year_b = year_a or b.year != _today().year
+    if button is True:
+        return i18n.fmt_range_button(a, b, year_a, year_b)
+    if button:
+        return T("{from_day} – {to_day}", from_day=i18n.fmt_day(a, year=year_a, button=True),
+                 to_day=i18n.fmt_day(b, year=year_b, button=True))
+    return T("{from_day} to {to_day}", from_day=i18n.fmt_day(a, year=year_a), to_day=i18n.fmt_day(b, year=year_b))
+
+
+# ---- how wide a button may be (a phone cuts the rest off) ----------------------
+BUTTON_MAX_GU = 24     # letter boxes (grapheme clusters) on a full-width button in Gujarati script
+BUTTON_MAX_LATIN = 30  # characters on a full-width button in Latin letters
+
+
+def _boxes(label) -> int:
+    """Letter boxes a label takes on a phone: a consonant cluster with its
+    vowel sign is one, an emoji (with its variation selector) is one."""
+    n, prev = 0, ""
+    for ch in str(label or ""):
+        if unicodedata.category(ch) in ("Mn", "Mc", "Me") or ch in "\u200d\ufe0f" or prev in ("\u0acd", "\u200d"):
+            prev = ch
+            continue
+        n += 1
+        prev = ch
+    return n
+
+
+def _fits_button(label) -> bool:
+    """A full-width button shows this label whole."""
+    gu = any("\u0a80" <= ch <= "\u0aff" for ch in str(label or ""))
+    return _boxes(label) <= (BUTTON_MAX_GU if gu else BUTTON_MAX_LATIN)
 
 
 def _shift_month(year: int, month: int, delta: int):
@@ -1251,7 +1517,7 @@ def build_calendar_kb(year: int, month: int, min_date: "datetime.date | None" = 
 # Conversation
 # --------------------------------------------------------------------------
 
-GREETING = N("Jai Swaminarayan! 🙏\nTap the button below to share your phone number.")
+GREETING = N("Jai Swaminarayan! 🙏\nTap the button below to share your phone number, or type your 10-digit number.")
 PHONE_HELP = N("Please tap the <b>📱 Share my phone number</b> button, or type your 10-digit number.")
 SIDE_NAMES = {"e": N("Bhaiyo (E-Side)"), "i": N("Bheno (I-Side)")}
 SIDE_SHORT = {"e": N("Bhaiyo"), "i": N("Bheno")}
@@ -1327,6 +1593,10 @@ def _typed_phone(text) -> str:
         return "1" + d if len(d) == 10 else (d if len(d) == 11 and d.startswith("1") else "")
 
     digits = "".join(ch for ch in raw if ch in "0123456789")
+    if raw.strip().startswith("+") and re.fullmatch(r"\+[0-9 ().\-]+", raw.strip()) and 8 <= len(digits) <= 15:
+        # r5 vol (reality a #15): a number typed with its country code (+91 ..., +44 ...). It is shown
+        # back ("Is this your number?") before it is saved, like every typed number.
+        return ok(digits) or digits
     runs = ["".join(ch for ch in r if ch in "0123456789") for r in re.findall(r"[0-9][0-9 ().\-]*[0-9]", raw)]
     runs = [r for r in runs if 10 <= len(r) <= 11]
     if len(runs) != 1:
@@ -1513,11 +1783,87 @@ _SERVICE_KEYS = ("pinned_message", "new_chat_members", "left_chat_member", "new_
                  "delete_chat_photo", "message_auto_delete_timer_changed", "successful_payment")
 
 
+_MEDIA_KEYS = ("photo", "voice", "video", "video_note", "sticker", "animation", "audio", "document", "location", "poll")
+_albums: dict = {}  # chat id -> (media_group_id, monotonic time) of the album answered last
+
+
+def _album_repeat(chat_id, message: dict) -> bool:
+    group = message.get("media_group_id") if isinstance(message, dict) else None
+    if not group:
+        return False
+    now = time.monotonic()
+    seen = _albums.get(chat_id)
+    _albums[chat_id] = (group, now)
+    if len(_albums) > 2000:
+        _albums.clear()
+    return bool(seen and seen[0] == group and now - seen[1] < 120)
+
+
+LATE_MESSAGE = datetime.timedelta(minutes=10)
+_DAY_WORD_RE = re.compile(r"\b(today|tomorrow|tmrw|tmw|tonight)\b")
+
+
+def _late_day_word(chat_id, u: dict, message: dict, text: str) -> bool:
+    """r5 vol (reality a #14): Telegram keeps updates while the bot is down
+    and delivers them later (up to 24 hours). "sick today" typed at 11:55 pm
+    and handled after midnight would mark the NEXT day. "today" means the day
+    the message was written (message.date): when that day is over, the bot
+    does not guess -- it says so and asks which day."""
+    sent = message.get("date") if isinstance(message, dict) else None
+    if _TEST_TODAY or not isinstance(sent, int) or isinstance(sent, bool) or sent <= 0:
+        return False
+    try:
+        sent_at = datetime.datetime.fromtimestamp(sent, datetime.timezone.utc)
+    except (OverflowError, OSError, ValueError):
+        return False
+    if _utcnow() - sent_at < LATE_MESSAGE or _coord_local(sent_at).date() >= _today():
+        return False
+    if (not has_profile(u) or needs_last_name(u) or "_np" in u or u.get("step") not in (None, "", "entry", "sickday")
+            or not _DAY_WORD_RE.search(to_latin(text).lower())):
+        return False
+    reset_answers(u)
+    _next_lead[chat_id] = T("You wrote that on {day}, but it reached me only now. Which day do you mean?",
+                            day=_nice(_coord_local(sent_at).date())) + "\n\n"
+    try:
+        ask_sick_day(chat_id, u)
+    finally:
+        _next_lead.pop(chat_id, None)
+    return True
+
+
+def _unknown_command(chat_id, u: dict, text: str, from_user=None) -> bool:
+    """r5 vol (reality a #7): a typed or tapped /command the bot does not
+    have (/help, /cancel, ...) was stored as the answer to the question on
+    screen ("/help" as the reason on the form). It never is an answer: one
+    sentence, then the question that is open again (or the menu / sign-up)."""
+    if not re.match(r"/[A-Za-z][A-Za-z0-9_]{0,31}(@\w+)?(\s|$)", text or ""):
+        return False  # ("/" alone, "/ sick", "12/25": not a command)
+    note = T("I don't know that command.")
+    step = u.get("step")
+    if not has_profile(u) or "_np" in u or step in SIGNUP_STEPS:
+        resume_signup(chat_id, u, from_user, note)
+    elif step in (None, "", "entry", "mine"):
+        reset_answers(u)
+        u["_hello"] = note + "\n"
+        ask_entry_choice(chat_id)
+    else:
+        _next_lead[chat_id] = note + "\n\n"
+        try:
+            resend_current(chat_id, u, from_user)
+        finally:
+            _next_lead.pop(chat_id, None)
+    return True
+
+
 def handle_other(chat_id, u: dict, message: dict, from_user=None) -> None:
     """A photo, voice note, sticker ... : nothing the bot can read."""
     if any(k in message for k in _SERVICE_KEYS):
         return
+    if _album_repeat(chat_id, message):
+        return  # r5 vol: an album of 5 photos is 5 updates; it gets ONE answer
     msg = T("Please use the buttons, or type your answer.")
+    if any(k in message for k in _MEDIA_KEYS):
+        msg = T("Sorry, I can't read photos, voice messages or stickers.") + " " + msg
     step = u.get("step")
     if not has_profile(u) or step in SIGNUP_STEPS:
         resume_signup(chat_id, u, from_user, msg)
@@ -1526,7 +1872,12 @@ def handle_other(chat_id, u: dict, message: dict, from_user=None) -> None:
         u["_hello"] = msg + "\n"
         ask_entry_choice(chat_id)
     else:
-        send_message(chat_id, msg, kb([[(T("🏠 Menu"), "latest:menu:")]]))
+        # r5 vol: one kind sentence, then the question that is open, again (was: the sentence alone)
+        _next_lead[chat_id] = msg + "\n\n"
+        try:
+            resend_current(chat_id, u, from_user)
+        finally:
+            _next_lead.pop(chat_id, None)
 
 
 def cancel_enabled() -> bool:
@@ -1536,7 +1887,7 @@ def cancel_enabled() -> bool:
 # After a line such as "That button is from an earlier step." that stands alone (no menu and no
 # question follows it): what to do next.
 STALE_NEXT = N("Please answer the newest message, or tap 🏠 Menu.")
-MENU_SICK = N("🤒 I can't come today or tomorrow")
+MENU_SICK = N("🤒 Can't come today or tomorrow")  # r5 vol: 30 characters (was 32: cut on a narrow phone)
 MENU_PLANNED = N("📅 I'll be away on a later date")
 MENU_CANCEL = N("↩️ I can come after all")
 MENU_CANCEL_OTHER = MENU_CANCEL  # one label: it opens the list of absences
@@ -1658,7 +2009,7 @@ def ask_entry_choice(chat_id):
     waiting_line = ""
     if SWAP_ENABLED:
         waiting_line, rows = _swap_menu(chat_id, u)
-    text, rows = _menu_parts(u, hello, waiting_line, rows)
+    text, rows = _menu_parts(u, hello, waiting_line, rows, top=_question_menu(chat_id, u))
     if GUJARATI_ENABLED:
         rows = rows + [[_lang_btn()]]  # always the last row; not one of the menu's seven
     send_message(chat_id, text, kb(rows))
@@ -2011,7 +2362,11 @@ def _confirm_screen(u: dict, ref):
     in the current language. Changes nothing, so it can be shown again (after
     a language switch) without making a second request."""
     rows = [[{"text": T("👉 Open form and press Submit"), "url": build_prefill_url(u, ref)}]]
-    tail = "\n\n" + T("⚠️ <b>Not sent yet.</b> Tap 👉 below, then press <b>Submit</b> on the form.")
+    # r5 vol: what the bot KNOWS (it cannot see the tap, the form or Submit): one more step is left, and the
+    # only proof of "done" is the form's own page. The warning leads, so nobody reads the summary as "done".
+    tail = "\n\n" + T_dyn(_ONE_MORE_STEP) + "\n" + T_dyn(_DONE_ONLY_WHEN) + " " + T_dyn(_WILL_MESSAGE)
+    if _reason_cut(u):
+        tail += "\n" + T("<i>Your reason was long, so I shortened it on the form.</i>")
     when = html.escape(request_summary(u), quote=False)
     if u.get("_cancel"):
         head = T("<b>Cancelling your absence</b>")
@@ -2020,7 +2375,7 @@ def _confirm_screen(u: dict, ref):
             head = T("<b>Step 1 of 2:</b> cancelling your absence")
             tail += " " + T("Then tap <b>{button}</b>.", button=T_dyn(REPORT_NEW))
             rows.append([{"text": T_dyn(REPORT_NEW), "callback_data": "change:new"}])
-        body = head + "\n" + T("You'll be back on the schedule for {when}.", when=when)
+        body = _for_whom(u, head) + "\n" + T("You'll be back on the schedule for {when}.", when=when)
         keep = _parse_mdy(u["answers"].get("_keep_until"))
         if keep:
             body += " " + T("You stay marked off until {day}.", day=_nice(keep))
@@ -2028,15 +2383,15 @@ def _confirm_screen(u: dict, ref):
         reason = (u["answers"].get("reason") or "").strip()
         if reason:
             when = T("{when} · {reason}", when=when, reason=html.escape(_reason_shown(reason), quote=False))
-        body = (T("<b>Marking you off again</b>") if u.get("_undo") else T("<b>Reporting an absence</b>")) + f"\n{when}"
+        body = _for_whom(u, T("<b>Marking you off again</b>") if u.get("_undo") else T("<b>Reporting an absence</b>")) + f"\n{when}"
     rows.append([{"text": T("🏠 Menu"), "callback_data": "confirm:no"}])
     markup = {"inline_keyboard": rows}
     hint = ""
     if RECEIPT_LINK_HINT and ref:
         # Telegram cannot show text below a button, so this is the message's
         # last line, which sits right above the button.
-        hint = "\n" + T("<i>After Submit, tap Back to Telegram on the thank-you page to get a receipt.</i>")
-    return body + tail + hint, markup
+        hint = "\n" + T("<i>After Submit, tap Back to Telegram on the thank-you page, then tap START at the bottom of the chat.</i>")
+    return T_dyn(_NOT_DONE_HEAD) + "\n" + body + tail + hint, markup
 
 
 # --------------------------------------------------------------------------
@@ -2097,7 +2452,56 @@ def build_prefill_url(u: dict, ref: "str | None" = None) -> str:
     # only recognizes %20 for spaces inside a prefill value, not '+'.
     # Confirmed 8/15/2026 -- a '+'-encoded link left every choice question
     # unanswered even though the URL looked identical apart from that.
-    return FORM_BASE_URL + "&" + urllib.parse.urlencode(params, quote_via=urllib.parse.quote)
+    return _form_link(params)
+
+
+# r5 vol (reality c #7, a #9): the whole link stays under FORM_URL_MAX characters (a Gujarati letter is 9
+# characters once encoded: a 300-letter reason alone made a 2,900-character button, which Telegram may
+# refuse), and it asks Forms for its English interface, so the button at the bottom reads "Submit" on a
+# phone set to Gujarati or Hindi too. Source for the parameter: Microsoft Support, "Language settings for
+# Microsoft Forms" ("The lang parameter controls the interface language (buttons, thank you screen
+# language, etc.)", examples lang=fr-FR, lang=de on a ResponsePage.aspx link). Its effect on a PRE-FILLED
+# link is not documented: two_phone_checklist.md, test 2. The bot's wording does not depend on it.
+FORM_URL_MAX = 2000
+FORM_LANG = os.environ.get("FORM_LANG", "en-US").strip()
+
+
+def _form_link(params: dict) -> str:
+    """The pre-filled link for these answers; a long typed reason is cut
+    (whole characters, an ellipsis at the end) until the link fits."""
+    tail = "&lang=" + urllib.parse.quote(FORM_LANG) if FORM_LANG else ""
+    params = dict(params)
+    key = FIELD_IDS["reason"]
+    while True:
+        # quote_via=quote (not the default quote_plus) is required: see build_prefill_url.
+        url = FORM_BASE_URL + "&" + urllib.parse.urlencode(params, quote_via=urllib.parse.quote) + tail
+        reason = params.get(key) or ""
+        if len(url) < FORM_URL_MAX or not reason:
+            return url
+        over = len(url) - FORM_URL_MAX + 1
+        keep = max(0, len(reason.rstrip("…")) - max(1, over // 9) - 1)
+        params[key] = (reason[:keep].rstrip() + "…") if keep > 0 else ""
+        if not params[key]:
+            params.pop(key)
+
+
+def _reason_cut(u: dict) -> bool:
+    """The typed reason does not fit the form link whole (the last-step screen says so)."""
+    reason = ((u.get("answers") or {}).get("reason") or "")
+    if not reason or not _answers_ok(u):
+        return False
+    try:
+        sent = urllib.parse.parse_qs(urllib.parse.urlsplit(build_prefill_url(u, None)).query).get(FIELD_IDS["reason"], [""])[0]
+    except Exception:  # noqa: BLE001
+        return False
+    return sent != reason
+
+
+def _for_whom(u: dict, title: str) -> str:
+    """The title line of a last-step screen, with WHOSE absence this is (reality a #8: a couple on one
+    phone and one Telegram account reports with the name that signed up)."""
+    name = html.escape(f"{u.get('first_name', '')} {u.get('last_name', '')}".strip(), quote=False)
+    return T("{title} · For: <b>{name}</b>", title=title, name=name) if name else title
 
 
 # --------------------------------------------------------------------------
@@ -2268,7 +2672,7 @@ def _summary_words(rec: dict, kind: str) -> str:
             if s.get("m"):
                 return _nice_range(_fmt_date(first), _fmt_date(last))
             return _form_summary(kind, first, last, s.get("p") or "", s.get("t") or "")
-    return rec.get("summary", "")
+    return _old_words(rec.get("summary", ""), rec)  # (an earlier build's record: its English text, read back)
 
 
 def _trim_requests(reqs: list, keep: dict) -> None:
@@ -2332,9 +2736,7 @@ def mark_latest_sent(u: dict) -> "dict | None":
 
 def receipt_text(rec) -> str:
     when = _esc(_rec_when(rec))
-    if rec.get("kind") == "back_in":
-        return T("Thank you. I will message you here when you are back on the schedule for {when}.", when=when)
-    return T("Thank you. I will message you here when you are marked off for {when}.", when=when)
+    return T("Thank you. I'll message you here when the form for {when} reaches me (usually a minute).", when=when)
 
 
 def result_text(kind: str, status: str, summary: str) -> str:
@@ -2343,13 +2745,17 @@ def result_text(kind: str, status: str, summary: str) -> str:
         if status == "Applied":
             return T("✅ You're back on the schedule for {when}. See you then!", when=s)
         if status == "Pending":
-            return T("📌 Saved. You'll be put back on the schedule for {when} when the schedule is ready.", when=s)
-        return T("👀 Received: you can come {when}. A coordinator will check it. Nothing more to do.", when=s)
+            return T("📌 Saved: you can come {when}. That month's schedule isn't made yet, so nothing is changed yet. "
+                     "It will be applied when the schedule is ready.", when=s)
+        return T("👀 The form arrived: you can come {when}. But the schedule was <b>NOT changed automatically</b>. "
+                 "A coordinator has to do it by hand. You don't need to do anything more.", when=s)
     if status == "Applied":
         return T("✅ You're marked off for {when}. Thank you for letting us know.", when=s)
     if status == "Pending":
-        return T("📌 Saved for {when}. You'll be marked off when the schedule is ready.", when=s)
-    return T("👀 Received for {when}. A coordinator will check it. Nothing more to do.", when=s)
+        return T("📌 Saved for {when}. That month's schedule isn't made yet, so nothing is marked. "
+                 "It will be applied when the schedule is ready.", when=s)
+    return T("👀 The form for {when} arrived, but the schedule was <b>NOT changed automatically</b>. "
+             "A coordinator has to do it by hand. You don't need to do anything more.", when=s)
 
 
 def result_markup(rec: dict):
@@ -2393,6 +2799,7 @@ def _send_result(chat_id, text, markup, say=None, ref=None) -> None:
     """The volunteer's result message. For a swap (notes for the coordinators
     are queued) it goes first through the same durable queue, so a restart in
     the middle neither repeats it nor loses the coordinators' TO DO."""
+    _fc_after_result(chat_id, ref)  # r5 vol: the form clock stops; a "FORM RESULT MISSING" item is closed
     with _req_lock:
         swap = bool(_group_outbox)
         if swap:
@@ -2400,7 +2807,10 @@ def _send_result(chat_id, text, markup, say=None, ref=None) -> None:
             _group_outbox.insert(0, (chat_id, text, markup,
                                      {"say": say, "rows": {"f": "result", "a": [ref]}} if say is not None and ref else {}))
     if not swap:
-        send_message(chat_id, text, markup)
+        # open items 5: nobody is waiting at the phone for this one. Refused by Telegram: kept and retried.
+        status = say["a"][3] if isinstance(say, dict) and len(say.get("a") or []) > 3 else ""
+        _tell(chat_id, say if say is not None and ref else None, {"f": "result", "a": [ref]} if say is not None and ref else None,
+              key=f"res:{ref}:{status}" if ref else None, text=text, markup=markup)
     _flush_group_outbox()
 
 
@@ -2521,11 +2931,20 @@ def _deliver_note(item: dict) -> bool:
     """One queued note. True only when Telegram accepted it (or it is no
     longer needed). A TO DO is worded when it is sent, so a retry is never
     out of date, and its message id is remembered on the swap."""
+    if item.get("void"):
+        return True  # r5 group: an edit of a message that went away with the old group
     if item.get("refresh"):
-        _refresh_by_aid(item["refresh"])
+        why = _refresh_by_aid(item["refresh"], True)
+        if why is not None:
+            _note_refusal(item, why)  # r5 group: an edit Telegram had no time for (429) is made later
+            return False
         return True
-    chat = item.get("chat")
+    if item.get("post") or item.get("gitem"):
+        return _deliver_coord(item)  # r5 group: an open item posted again / a TO DO of the group
+    chat = item["chat"] = _gid(item.get("chat"))
     text, markup, slot, rec = item.get("text", ""), item.get("markup"), item.get("slot"), None
+    if item.get("ask") and not _ask_live(item):
+        return True  # a swap question that was answered, cancelled or re-addressed while it waited
     if slot:
         with _req_lock:
             owner = _appr_index.get(item.get("aid"))
@@ -2535,8 +2954,11 @@ def _deliver_note(item: dict) -> bool:
                 return True
             text, markup = _slot_render(owner, item["aid"], rec, slot)
     if item.get("edit"):
-        call("editMessageText", {"chat_id": chat, "message_id": item["edit"], "parse_mode": "HTML",
-                                 "text": _tag(text), "reply_markup": markup or {"inline_keyboard": []}})
+        result = _gcall("editMessageText", {"chat_id": chat, "message_id": item["edit"], "parse_mode": "HTML",
+                                            "text": _tag(text), "reply_markup": markup or {"inline_keyboard": []}})
+        if _edit_retry(result):
+            _note_refusal(item, result)
+            return False
         return True
     text, markup = _reword(item, chat, text, markup)  # a volunteer: in the language they read NOW
     markup = _lang_row(chat, markup)  # (a volunteer's chat only; worded when it goes out)
@@ -2547,7 +2969,8 @@ def _deliver_note(item: dict) -> bool:
         if item.get("reply_to"):
             payload["reply_to_message_id"] = item["reply_to"]
             payload["allow_sending_without_reply"] = True
-        result = call("sendMessage", payload) or {}
+        result = _gcall("sendMessage", payload) or {}
+        chat = item["chat"] = _gid(chat)
         if result.get("ok"):
             msg_id = (result.get("result") or {}).get("message_id")
             if slot:
@@ -2563,9 +2986,14 @@ def _deliver_note(item: dict) -> bool:
                         appr.setdefault("form_msgs", []).append([chat, msg_id])
             if _is_chat_id(chat) and chat > 0:
                 _note_sent(chat, result, markup)  # a private chat: vol's newest-message book-keeping
+            if item.get("ask"):
+                asked = _find_trade(str(item["ask"]))
+                if asked:
+                    asked[2]["got"] = item.get("idem") or True  # the swap question is in their chat now
             return True
         new_id = (result.get("parameters") or {}).get("migrate_to_chat_id")
         if not new_id:
+            _note_refusal(item, result)  # when it may be tried again (back-off; 403: a few times a day)
             return False
         for side, gid in list(SWAP_APPROVAL_CHATS.items()):
             if gid == chat:
@@ -2609,6 +3037,12 @@ def _L_take(take, instead="") -> dict:
     return {"f": "take", "a": [take, instead]}
 
 
+def _L_old(text, near=None) -> dict:
+    """A shift text stored by an earlier build, as data: read back and worded
+    in the reader's language when it is sent (_old_words)."""
+    return {"f": "old", "a": [str(text or ""), _old_near(near).isoformat()]}
+
+
 def _L_req_shift(rec: dict):
     """_req_shift(rec) as data."""
     key = _PART_KEY.get(rec.get("part_of_day") or "")
@@ -2617,14 +3051,14 @@ def _L_req_shift(rec: dict):
             return _L_shift(_fmt_date(datetime.date.fromisoformat(rec["first"])), key)
         except ValueError:
             pass
-    return str(rec.get("summary", ""))
+    return _L_old(rec.get("summary", ""), rec)
 
 
 def _L_partner_shift(rec: dict):
     """_partner_shift_words(rec) as data."""
     if rec.get("partner_day") and rec.get("partner_part"):
         return _L_shift(rec["partner_day"], rec["partner_part"])
-    return str(rec.get("partner_shift") or "")
+    return _L_old(rec.get("partner_shift") or "", rec)
 
 
 def _say(spec) -> str:
@@ -2644,8 +3078,15 @@ def _say(spec) -> str:
         return _esc(_say(a[0]))
     if f == "take":
         return _take_words(a[0], a[1] if len(a) > 1 else "")
+    if f == "old":
+        return _old_words(a[0], a[1] if len(a) > 1 else None)
     if f == "result":
         return _result_say(*a)
+    if f == "recwhen":  # r5 vol: a request's dates, for the form clock's questions
+        return _recwhen_say(*a)
+    if f == "todo":
+        with use_lang("en"):  # the coordinators' group
+            return todo_message(a[0], a[1] if len(a) > 1 else "todo") + (f"\n{a[2]}" if len(a) > 2 and a[2] else "")
     raise ValueError(f"unknown stored text {f!r}")
 
 
@@ -2661,6 +3102,8 @@ def _say_kb(rows, chat=None):
             return _form_markup(a[0], a[1] if len(a) > 1 else None)
         if f == "menu":
             return _menu_kb()
+        if f == "todo":
+            return todo_markup(a[0], a[1] if len(a) > 1 else "todo")  # r5 group: one Show button per open item
         if f == "result":
             rec = next((r for r in (users.get(chat) or {}).get("requests") or [] if r.get("ref") == a[0]), None)
             return result_markup(rec) if rec is not None else _menu_kb()
@@ -2693,12 +3136,12 @@ def _result_words(rec: dict, kind: str, status: str, picked=None, email: str = "
             was = _form_summary(kind, datetime.date.fromisoformat(picked[0]), datetime.date.fromisoformat(picked[1]),
                                 picked[2] or "", picked[3] or "")
         except (TypeError, ValueError, IndexError):
-            was = str(picked[4]) if len(picked) > 4 else ""
+            was = _old_words(picked[4]) if len(picked) > 4 else ""
         if was:
             text += "\n" + T("<i>(You changed it on the form. You first picked {when}.)</i>", when=html.escape(was, quote=False))
     if kind == "absence" and rec.get("swap"):
         text += "\n" + T("🔁 Instead: {shift}. A coordinator will confirm your new shift.",
-                         shift=html.escape(_take_words(rec.get("swap_take"), rec["swap"]), quote=False))
+                         shift=html.escape(_take_words(rec.get("swap_take"), rec["swap"], rec), quote=False))
     if email:
         text += "\n" + T("📧 A copy is on its way to {email}.", email=html.escape(email, quote=False))
     return text
@@ -2712,14 +3155,165 @@ def _queue_say(chat, spec, rows=None, **extra) -> None:
     _queue_message(chat, text, markup, say=spec, rows=rows, **extra)
 
 
+# ---- open items 5: a refused send is kept, and tried again with back-off ---------
+# What Telegram's answer to a sendMessage means for a message that matters:
+#   {} (no answer: network error, time-out, 5xx without a body), 5xx, 429
+#        -> try again: after retry_after when Telegram names one, else after
+#           30 s, 1 min, 2 min ... (at most 30 min apart), for DIRECT_KEEP (24 h);
+#   403 (the volunteer blocked the bot, or the bot is not in the group)
+#        -> try again after 1 h, 2 h, 4 h, then every 6 h, for OUTBOX_KEEP (7 days);
+#   400 / 404 and the like (the message or the chat is wrong): trying again
+#        cannot help -> a direct send is not queued; an entry already in the
+#        queue is kept as before, with the same back-off as a network error;
+#   ok false without an error code (not something Telegram sends): as before,
+#        tried again at the next opportunity.
+DIRECT_KEEP = datetime.timedelta(hours=24)
+RETRY_FIRST_SECONDS = 30
+RETRY_MAX_SECONDS = 30 * 60
+BLOCKED_FIRST_SECONDS = 3600
+BLOCKED_MAX_SECONDS = 6 * 3600
+RETRY_AFTER_MAX_SECONDS = 3600
+OUTBOX_TICK_SECONDS = 20
+
+
+def _refusal(result, tries: int = 1) -> "dict | None":
+    """None when Telegram accepted the message; else what to do about it:
+    {"delay": seconds until the next try, "blocked": 403, "final": trying
+    again cannot help}."""
+    if isinstance(result, dict) and result.get("ok"):
+        return None
+    step = min(RETRY_FIRST_SECONDS * 2 ** max(min(tries, 12) - 1, 0), RETRY_MAX_SECONDS)
+    if not isinstance(result, dict) or not result:
+        return {"delay": step}
+    code = result.get("error_code")
+    if not isinstance(code, int):
+        return {"delay": 0}
+    if code == 429:
+        try:
+            wait = int((result.get("parameters") or {}).get("retry_after") or 0)
+        except (TypeError, ValueError):
+            wait = 0
+        return {"delay": min(max(wait + 1, 1), RETRY_AFTER_MAX_SECONDS) if wait > 0 else step}
+    if code == 403:
+        return {"delay": min(BLOCKED_FIRST_SECONDS * 2 ** max(min(tries, 6) - 1, 0), BLOCKED_MAX_SECONDS), "blocked": True}
+    if code >= 500:
+        return {"delay": step}
+    return {"delay": step, "final": True}
+
+
+def _note_refusal(item: dict, result) -> dict:
+    """A queued entry was refused: count the try and set when the next one
+    may be made (kept on the entry, so it is saved with it)."""
+    item["tries"] = tries = int(item.get("tries") or 0) + 1
+    why = _refusal(result, tries) or {"delay": 0}
+    if why.get("blocked"):
+        item["blocked"] = True  # kept for OUTBOX_KEEP (a week), tried a few times a day
+    if why["delay"] > 0:
+        item["next"] = (_utcnow() + datetime.timedelta(seconds=why["delay"])).isoformat(timespec="seconds")
+    else:
+        item.pop("next", None)
+    return why
+
+
+def _key_done(key) -> bool:
+    """This message (by its idempotency key) is already waiting in the queue:
+    it must not be queued, or sent ahead of itself, a second time. (That it
+    is not SENT twice once it is out is the caller's own state: a result's
+    "seen" statuses, a swap's "nudged", a group's "sum_day" / "rem_at".)"""
+    if not key:
+        return False
+    with _req_lock:
+        return (any(i.get("idem") == key for i in _group_pending)
+                or any(len(i) > 3 and isinstance(i[3], dict) and i[3].get("idem") == key for i in _group_outbox))
+
+
+def _tell(chat, spec=None, rows=None, key=None, text=None, markup=None, replaces=None, **extra) -> bool:
+    """A message that matters, for somebody who is not at the phone right now
+    (a form's result, a nudge, the other volunteer's answer, a reminder for
+    the coordinators). Sent now when nothing is waiting for that chat. When
+    Telegram refuses it for a reason that can pass (see _refusal), or when
+    older messages for the chat are still waiting, it joins the durable
+    queue: saved, retried with back-off, in order per chat, worded in the
+    reader's language when it goes out. `key` names the message: the same
+    key is never sent or queued twice. spec / rows: the message as data
+    (_L ...); text / markup: its wording now, when the caller has it already.
+    replaces: a key prefix -- an older entry for this chat whose key starts
+    with it and that still waits is dropped (yesterday's summary is not sent
+    next to today's). quiet=True (kept on the entry): never delivered during
+    the night hours. True when it went out now."""
+    if _key_done(key):
+        return False
+    if text is None:
+        with use_lang(lang_for(chat)):
+            text, markup = _say(spec), _say_kb(rows, chat)
+    with _req_lock:
+        waiting = (any(i.get("chat") == chat for i in _group_pending)
+                   or any(i and i[0] == chat for i in _group_outbox))
+    item = dict(extra, chat=chat, text=text, markup=markup, ttl=int(DIRECT_KEEP.total_seconds() // 3600),
+                at=_utcnow().isoformat(timespec="seconds"))
+    if spec is not None:
+        item["say"], item["rows"] = spec, rows
+    if key:
+        item["idem"] = key
+    if not waiting:
+        result = _send_now(chat, text, markup)
+        why = _refusal(result)
+        if why is None:
+            return True
+        if why.get("final"):
+            logger.error("A message was refused for good (HTTP %s); not kept for a retry", result.get("error_code"))
+            return False
+        _note_refusal(item, result)
+    with _req_lock:
+        if replaces:
+            _group_pending[:] = [i for i in _group_pending
+                                 if not (i.get("chat") == chat and str(i.get("idem") or "").startswith(replaces))]
+        _group_pending.append(item)
+    logger.warning("A message could not be delivered now; kept and tried again later")
+    save_users(sync=True)
+    if waiting:
+        _flush_group_outbox()  # (behind the older ones for this chat: the order is kept)
+    return False
+
+
+def _outbox_due(now=None) -> bool:
+    """Something in the queue may be tried now."""
+    now = now or _utcnow()
+    with _req_lock:
+        if _group_outbox:
+            return True
+        for item in _group_pending:
+            if item.get("quiet") and _quiet_hours(now):
+                continue
+            nxt = _when(item.get("next"))
+            if nxt is None or nxt <= now:
+                return True
+    return False
+
+
+def outbox_loop() -> None:
+    """The retry clock: every OUTBOX_TICK_SECONDS, send what is due."""
+    while True:
+        time.sleep(OUTBOX_TICK_SECONDS)
+        try:
+            if _outbox_due():
+                _flush_group_outbox()
+        except Exception:  # noqa: BLE001 -- retrying must never take the bot down
+            logger.exception("Retrying queued messages failed")
+
+
 def _reword(item: dict, chat, text, markup):
-    """(text, keyboard) of a queued entry as it is sent NOW to a volunteer."""
-    if item.get("say") is None or not (_is_chat_id(chat) and chat > 0):
+    """(text, keyboard) of a queued entry as it is sent NOW to a volunteer
+    (or, for the coordinators' list of open items, to their group)."""
+    say = item.get("say")
+    if say is None or not ((_is_chat_id(chat) and chat > 0) or (isinstance(say, dict) and say.get("f") == "todo")):
         return text, markup
     try:
         with use_lang(lang_for(chat)):
             new_text = _say(item["say"])
             new_markup = _say_kb(item.get("rows"), chat) if item.get("rows") is not None else markup
+        if isinstance(item.get("rows"), dict) and item["rows"].get("f") == "todo" and not new_markup:
+            new_markup = None  # nothing is open any more: no buttons
         return (new_text or text), new_markup
     except Exception:  # noqa: BLE001 -- never lose the message: send it as it was worded when queued
         logger.exception("A queued message could not be worded again; sent as it was queued")
@@ -2728,8 +3322,11 @@ def _reword(item: dict, chat, text, markup):
 
 def _flush_group_outbox() -> None:
     """Send what is queued, oldest first. A note that cannot be delivered is
-    kept (and saved) and tried again on the next flow result or the next
-    contact with the group, for up to a week.
+    kept (and saved) and tried again on the next flow result, the next
+    contact with the group or the retry clock (outbox_loop), for up to a week
+    (a direct send that was refused: 24 hours, a week when the bot is
+    blocked). An entry that was refused waits out its back-off ("next") and,
+    meanwhile, so does everything behind it for the same chat.
 
     r3 integration: what is about to be sent is on disk BEFORE the first
     Telegram call (together with the state that caused it), and each note is
@@ -2759,9 +3356,19 @@ def _flush_group_outbox() -> None:
                         age = now - datetime.datetime.fromisoformat(item.get("at", ""))
                     except (TypeError, ValueError):
                         age = datetime.timedelta(0)
-                    if age <= OUTBOX_KEEP and (item.get("chat") in down or not _deliver_note(item)):
-                        down.add(item.get("chat"))  # keep the order within one chat
-                        continue
+                    keep = OUTBOX_KEEP
+                    if item.get("ttl") and not item.get("blocked"):
+                        try:
+                            keep = min(OUTBOX_KEEP, datetime.timedelta(hours=float(item["ttl"])))
+                        except (TypeError, ValueError):
+                            pass
+                    if age <= keep and item.get("quiet") and _quiet_hours(now):
+                        continue  # a reminder never goes out at night (and does not hold up what is behind it)
+                    if age <= keep:
+                        wait = _when(item.get("next")) if isinstance(item.get("next"), str) else None
+                        if item.get("chat") in down or (wait is not None and now < wait) or not _deliver_note(item):
+                            down.add(item.get("chat"))  # keep the order within one chat
+                            continue
                     with _req_lock:
                         _group_pending[:] = [x for x in _group_pending if x is not item]
                     changed = True
@@ -2913,6 +3520,41 @@ def _deliver_email(to: str, subject: str, text: str, html_body: str) -> bool:
     return False
 
 
+def _email_parts(u: dict, rec: dict, status: str) -> "dict | None":
+    """Subject / text / html of the confirmation email, in the volunteer's
+    language: emailtpl gets lang= and the summary (and the swap's new shift)
+    already worded in that language. An emailtpl.py that does not know lang
+    (the file of an earlier build), or that fails with it, is called the old
+    way: English words, no lang. None when no email can be built."""
+    lang = u.get("lang") if GUJARATI_ENABLED and u.get("lang") in i18n.LANGS else "en"
+    kind = rec.get("kind") or "absence"
+    base = dict(first_name=u.get("first_name", ""), kind=kind, status=status, approved_by=None, env_label=ENV_LABEL)
+    english_words = dict(summary=rec.get("summary", ""), swap=rec.get("swap") or None)
+    words = english_words
+    if lang != "en":
+        try:
+            with use_lang(lang):
+                words = dict(summary=_summary_words(rec, kind),
+                             swap=_take_words(rec.get("swap_take"), rec["swap"], rec) if rec.get("swap") else None)
+        except Exception:  # noqa: BLE001
+            logger.exception("Email: the summary could not be worded in the volunteer's language")
+            lang, words = "en", english_words
+    try:
+        parts = emailtpl.render_confirmation(lang=lang, **base, **words)
+        if isinstance(parts, dict) and all(isinstance(parts.get(k), str) and parts.get(k) for k in ("subject", "text", "html")):
+            return parts
+        logger.error("Email: emailtpl returned no usable message with lang=; building it without")
+    except TypeError:
+        pass  # an emailtpl.py without lang= (the old file): English, as before
+    except Exception:  # noqa: BLE001
+        logger.exception("Email: emailtpl failed with lang=; building it without")
+    try:
+        return emailtpl.render_confirmation(**base, **english_words)
+    except Exception:  # noqa: BLE001
+        logger.exception("Email: could not build the message")
+        return None
+
+
 def queue_confirmation_email(to: str, u: dict, rec: dict, status: str) -> bool:
     """Send the confirmation email in the background. True when one was
     started (so the Telegram message can say a copy is on its way). Never
@@ -2928,13 +3570,8 @@ def queue_confirmation_email(to: str, u: dict, rec: dict, status: str) -> bool:
             logger.warning("Email: daily cap reached, not sending")
             return False
         _email_state["count"] += 1
-    try:
-        parts = emailtpl.render_confirmation(
-            first_name=u.get("first_name", ""), kind=rec.get("kind") or "absence", status=status,
-            summary=rec.get("summary", ""), swap=rec.get("swap") or None,
-            approved_by=None, env_label=ENV_LABEL)
-    except Exception:  # noqa: BLE001
-        logger.exception("Email: could not build the message")
+    parts = _email_parts(u, rec, status)
+    if parts is None:
         return False
 
     def run():
@@ -3019,7 +3656,7 @@ def _picked_words(rec: dict, kind: str) -> str:
     year when it is not this year) from the request's own dates."""
     f, l = _rec_dates(rec)
     if f is None:
-        return rec.get("summary", "")
+        return _old_words(rec.get("summary", ""), rec)
     return _form_summary(kind, f, l, rec.get("part_of_day", ""), rec.get("time_text", ""))
 
 
@@ -3097,6 +3734,23 @@ def apply_phone_result(payload: dict) -> bool:
                 pool = by_user  # the volunteer changed the date on the form
             else:
                 pool = {}
+            # open items 8: the flow sent only the last 4 digits, and more than one signed-up volunteer with
+            # those digits has an open form. Dates alone are then a guess (two people off the same day):
+            # only ONE open form with this kind, exactly these dates AND this part of the day is a match.
+            full_phone = 10 <= len(_digits(payload.get("phone"))) <= 15
+            sharing = [c for c, rs in by_user.items() if rs and has_profile(users.get(c) or {})]
+            if not full_phone and len(sharing) > 1:
+                exact = {c: [r for r in by_user[c]
+                             if r.get("first") == first.isoformat() and r.get("last") == last.isoformat()
+                             and (first != last or (part and (r.get("part_of_day") or "") == part))] for c in sharing}
+                exact = {c: rs for c, rs in exact.items() if rs}
+                # (not one volunteer: the candidates stay as they are, so nobody is messaged; two halves of
+                #  one swap are reported to the coordinators by _swap_narrow)
+                pool = exact if len(exact) == 1 else {c: by_user[c] for c in sharing}
+                logger.warning("Flow result with only the last 4 digits of the phone, and %d volunteers who share them have an "
+                               "open form: %s. The flow should send the full phone number (parameter phone=).",
+                               len(sharing), "matched on kind + exact dates + part of the day" if len(pool) == 1
+                               else "treated as unmatched, nobody was messaged")
             pool = _swap_narrow(pool, rid, first, last, part)  # same last 4 digits on both sides of a swap
             if len(pool) != 1:
                 if not pool and len(owners) == 1:
@@ -3374,14 +4028,21 @@ def _short_label(rec) -> str:
 
 
 def show_my_absences(chat_id, u: dict, start: int = 0) -> None:
+    """The list screen. SHOW_MY_ABSENCES off: the same screen limited to what
+    is waiting for a tap (forms not sent yet, swaps in progress, new dates
+    not reported) -- what the menu's "📋 More…" opens; no list of absences."""
     u["step"] = "mine"
+    todo_only = not SHOW_MY_ABSENCES
     # One row per shift, 8 at a time, "Show more" for the next 8.
     swap_lines, swap_rows = _swap_menu(chat_id, u) if SWAP_ENABLED and start == 0 else ("", [])
     # (a swap's form button on the same screen: the absence's form button then names its day)
     twin = any(isinstance(b, dict) and b.get("url") for row in swap_rows for b in row)
-    lines, rows, start, more = _mine_rows(u, start, twin)
+    lines, rows, start, more = _mine_rows(u, start, twin, absences=not todo_only)
     if more:
         lines.append(T("…and {count} more", count=more))
+    if start == 0:
+        q_lines, q_rows = _question_menu(chat_id, u)  # another volunteer's question: on top until it is answered
+        lines, rows = q_lines + lines, q_rows + rows
     if SWAP_ENABLED and start == 0:
         # Swaps in progress: the same lines and buttons as the menu (one
         # wording, one way to stop a swap). A swap whose form went through is
@@ -3395,11 +4056,14 @@ def show_my_absences(chat_id, u: dict, start: int = 0) -> None:
         if waiting is not None and not any(x.get("kind") == "absence" for x in unsent_forms(u)):
             lines.append(T("⚠️ <b>New dates not reported yet.</b>"))
             rows += [[(T_dyn(REPORT_NEW), "change:new")], [(T("❌ No new dates"), f"change:none:{waiting['ref']}")]]
-    text = "\n".join(lines) if lines else T("You have no upcoming absences.")
-    gone = cancelled_recently(u, active_shifts(u))
-    if gone:
-        text += "\n" + T("<i>Cancelled recently: {list}</i>", list="; ".join(_esc(g) for g in gone))
-    text += "\n\n" + T("<i>Only shows what you reported through this bot.</i>")
+    if todo_only:
+        text = "\n".join(lines) if lines else T("Nothing else is waiting.")
+    else:
+        text = "\n".join(lines) if lines else T("You have no upcoming absences.")
+        gone = cancelled_recently(u, active_shifts(u))
+        if gone:
+            text += "\n" + T("<i>Cancelled recently: {list}</i>", list="; ".join(_esc(g) for g in gone))
+        text += "\n\n" + T("<i>Only shows what you reported through this bot.</i>")
     if more:
         rows.append([(T_dyn(SHOW_MORE), f"mine:more:{start + MY_ABSENCES_MAX}")])
     rows.append([(T("🏠 Menu"), "mine:back")])
@@ -3577,7 +4241,7 @@ _CAL_STEPS = ("single_day", "first_day", "last_day")
 _ABSENCE_STEPS = _CAL_STEPS + ("days", "sickday", "sickpart", "part_of_day", "time_text", "reason",
                                "confirm", "mine", "cancel_pick", "range", "early", "early_day", "td")
 _ABSENCE_KINDS = ("entry", "sickday", "sickpart", "reasonquick", "days", "cal", "part", "reason",
-                  "latest", "change", "mine", "confirm", "far", "td", "early", "unsent")
+                  "latest", "change", "mine", "confirm", "far", "td", "early", "unsent", "fc")
 _MONTH_WORDS = {name[:3].lower(): i + 1 for i, name in enumerate(_MONTH_NAMES)}
 MAX_REASON = 300
 FAR_AHEAD = datetime.timedelta(days=183)  # a typed date further away than this is asked back
@@ -4038,11 +4702,8 @@ def _absence_typed(chat_id, u: dict, text: str, step) -> bool:
             _back_to_menu(chat_id, u)  # the menu's first line says what is not sent yet
         else:
             rows = [[{"text": T_dyn(_FORM_BTN), "url": last["form_url"]}]] if last and last.get("form_url") else []
-            send_message(chat_id,
-                         T("⚠️ <b>Not sent yet.</b> Tap 👉 below, then press <b>Submit</b> on the form.\n"
-                           "Already pressed Submit? Then you're done. I'll message you here in a minute.") if rows else
-                         T("⚠️ <b>Not sent yet.</b> Tap 👉 above, then press <b>Submit</b> on the form.\n"
-                           "Already pressed Submit? Then you're done. I'll message you here in a minute."),
+            # r5 vol: the truth, whatever they did: nothing has reached the bot, and what "done" looks like
+            send_message(chat_id, T_dyn(_NOT_HEARD) + " " + T_dyn(_DONE_ONLY_WHEN),
                          kb(rows + [[(T("🏠 Menu"), "latest:menu:")]]))
     return True
 
@@ -4119,7 +4780,7 @@ def _absence_callback(chat_id, u: dict, kind: str, value: str, message_id=None) 
         return False
     if kind == "entry" and (value != "cancel" or not cancel_enabled()):
         return False
-    if kind == "mine" and not SHOW_MY_ABSENCES:
+    if kind == "mine" and not SHOW_MY_ABSENCES and value not in ("todo", "back"):
         return False
     try:
         return _absence_button(chat_id, u, kind, value, message_id)
@@ -4188,11 +4849,11 @@ def _absence_button(chat_id, u: dict, kind: str, value: str, message_id) -> bool
         rec = next((r for r in u.get("requests") or [] if r.get("ref") == ref), None)
         if sub != "no" or rec is None or rec.get("status") != "opened":
             return stale()
-        rec["gone"] = True
-        rec.pop("form_url", None)
-        # final review: say what is true now (nothing was sent, nothing changed), not what the bot will do
-        _menu_with_note(chat_id, u, T("OK. Nothing was sent and nothing has changed for {when}.", when=_esc(_rec_when(rec, button=True))))
+        _fc_forget(chat_id, u, rec)  # r5 vol: the answer is true whether or not Submit was pressed
         return True
+
+    if kind == "fc":  # r5 vol: the answer to "Did you press Submit on the form?"
+        return _fc_tap(chat_id, u, value)
 
     if kind == "sickpart":
         if value not in ("full", "am", "pm") or step != "sickpart" or not _one_day_ok(u):
@@ -4412,6 +5073,7 @@ FORGET_BTN = N("❌ Forget it")
 REPORT_NEW = N("📅 Report the new dates")
 _STEP2_OF_2 = N("<b>Step 2 of 2:</b> report your new dates.")
 MENU_MAX_BUTTONS = 7
+MENU_MORE = N("📋 More…")  # SHOW_MY_ABSENCES off: what the menu has no room for (mine:todo)
 MENU_MAX_LINES = 3
 # Buttons that answer the question on screen (everything else starts something of its own).
 _ANSWER_KINDS = ("sickday", "sickpart", "part", "reasonquick", "reason", "days", "cal", "far", "td", "early",
@@ -4431,6 +5093,15 @@ def _note_sent(chat_id, res, markup) -> None:
         result = res.get("result") if isinstance(res, dict) else None
         mid = result.get("message_id") if isinstance(result, dict) else None
         rows = markup.get("inline_keyboard") if isinstance(markup, dict) else None
+        if u is not None and mid:
+            # swap direct: is the newest message in this chat another volunteer's Yes / No question?
+            # (a typed "yes" / "હા" right after it answers it: see _answer_typed)
+            code = next((str(b.get("callback_data"))[10:] for row in rows or [] for b in row if isinstance(b, dict)
+                         and str(b.get("callback_data") or "").startswith("trade:yes:")), None)
+            if code and u.get("step") != "trade_answer":  # (trade_answer: a typed answer is read there anyway)
+                u["_asked"] = code
+            else:
+                u.pop("_asked", None)
         if u is None or not mid or not rows:
             return
         kinds = {str(b.get("callback_data") or "").partition(":")[0] for row in rows for b in row if isinstance(b, dict)}
@@ -4466,6 +5137,8 @@ def _vol_idle(u: dict) -> bool:
         return False
     if step == "swap_how" and now - then <= UNSENT_KEEP and (u.get("_swap") or {}).get("retry"):
         return False  # "I couldn't reach the coordinators ... try again": Try again must still work
+    if step == "swap_who" and now - then <= UNSENT_KEEP:
+        return False  # "Who are you swapping with?": looking up a phone number takes longer than half an hour
     reset_answers(u)
     return True
 
@@ -4526,11 +5199,12 @@ def _vol_tap_gate(chat_id, u: dict, cq: dict, message_id) -> bool:
         _menu_with_note(chat_id, u, T_dyn(NOTE_IDLE))
         return True
     step = u.get("step")
-    if data in _MENU_TAPS or data == "cal:noop" or kind in ("trade", "swdrop", "swcancel", "appr"):
+    if data in _MENU_TAPS or data == "cal:noop" or kind in ("trade", "swdrop", "swcancel", "appr", "fc"):
         return False
     if step == "confirm":
         if kind in _ANSWER_KINDS:  # a second tap on a question that is already answered
             answer_callback(cq["id"], T_dyn(NOTE_NEWEST))
+            _newest_again(chat_id, u, cq, message_id)
             return True
         return False
     if step not in _OPEN_STEPS:
@@ -4546,12 +5220,25 @@ def _vol_tap_gate(chat_id, u: dict, cq: dict, message_id) -> bool:
             _old_calendar(chat_id, u)
             return True
         answer_callback(cq["id"], T_dyn(NOTE_NEWEST))
+        _newest_again(chat_id, u, cq, message_id)
         return True
     older = known and isinstance(u.get("_q"), int) and isinstance(message_id, int) and message_id < u["_q"]
     if older or (kind in _ANSWER_KINDS and not _tap_fits(u, step, kind, value)):
         answer_callback(cq["id"], T_dyn(NOTE_NEWEST))
+        _newest_again(chat_id, u, cq, message_id)
         return True
     return False
+
+
+def _newest_again(chat_id, u: dict, cq: dict, message_id) -> None:
+    """r5 vol (reality a #3): a tap on an older button used to get only a
+    toast (a grey line for two seconds, easily missed: "the bot is dead").
+    The question that is open is sent again, as the newest message. Nothing
+    they chose is lost. (A double tap gets it once.)"""
+    if is_double_tap(chat_id, message_id, cq.get("data", "")):
+        return
+    u["_at"] = _utcnow().isoformat(timespec="seconds")
+    resend_current(chat_id, u, cq.get("from", {}))
 
 
 def _old_calendar(chat_id, u: dict) -> None:
@@ -4595,20 +5282,16 @@ def _rec_dates(rec):
         return None, None
 
 
-def _rec_when(rec: dict, button: bool = False) -> str:
+def _rec_when(rec: dict, button=False) -> str:
     """'Wed, Dec 30 · Morning (AM)' / 'Mon, Dec 28, 2026 to Sun, Jan 10, 2027',
     always from the request's own dates (weekday, and the year when it is not
-    this year). On a button a whole day is just the date."""
+    this year; see _nice_range). On a button a whole day is just the date.
+    button="line": the button's short wording inside a sentence."""
     first, last = _rec_dates(rec)
     if first is None:
-        return rec.get("summary", "")
-    if first != last and (button or first.year == last.year):
-        # Two days of the same year: the year (when it is not this year) once, at the end.
-        a = i18n.fmt_day(first, year=first.year != _today().year and first.year != last.year, button=button)
-        b = _nice(last, button)
-        return T("{from_day} – {to_day}", from_day=a, to_day=b) if button else T("{from_day} to {to_day}", from_day=a, to_day=b)
+        return _old_words(rec.get("summary", ""), rec)
     if first != last:
-        return _nice_range(first, last)
+        return _nice_range(first, last, button)
     text = _nice(first, button)
     glue = (lambda day, part: Tb("{day} · {part}", day=day, part=part)) if button else (
         lambda day, part: T("{day} · {part}", day=day, part=part))
@@ -4643,7 +5326,7 @@ def _status_line(u: dict, r: dict) -> str:
             return T("🟡 {when}: you said you can come. A coordinator is checking", when=when)
         if status == "pending":
             return T("🟡 {when}: you said you can come. Saved until the schedule is ready", when=when)
-        return T("🟡 {when}: you said you can come. I'll message you here", when=when)
+        return T("🟡 {when}: you said you can come. Waiting for the form", when=when)
     back = _waiting_back(u, r)
     if back is not None:
         first, _last = _rec_dates(back)
@@ -4659,10 +5342,10 @@ def _status_line(u: dict, r: dict) -> str:
     if status == "applied":
         return T("✅ {when}: you're marked off", when=when)
     if status == "review":
-        return T("🟡 {when}: a coordinator is checking", when=when)
+        return T("🟡 {when}: NOT marked off yet. A coordinator has to do it by hand", when=when)
     if status == "pending":
-        return T("🟡 {when}: saved until the schedule is ready", when=when)
-    return T("🟡 {when}: sent. I'll message you here", when=when)
+        return T("🟡 {when}: saved, NOT marked off yet (that month's schedule isn't made)", when=when)
+    return T("🟡 {when}: waiting for the form", when=when)
 
 
 def _part_of(rec: dict) -> str:
@@ -4744,7 +5427,7 @@ def cancelled_recently(u: dict, active: list) -> list:
         _first, last = _rec_dates(src)
         if last is None or last < today or any(_covers(src, a) for a in active):
             continue
-        when = _rec_when(src, button=True)
+        when = _rec_when(src, button="line")
         if when not in out:
             out.append(when)
         if len(out) == 3:
@@ -4756,13 +5439,13 @@ def cancelled_recently(u: dict, active: list) -> list:
 
 def unsent_forms(u: dict) -> list:
     """Requests whose last-step screen was shown and for which no result has
-    come: newest first. Quietly gone after 24 hours, when the dates pass, when
-    the volunteer starts the same kind of report again or taps Forget it. (Approved
-    swaps have their own line.)"""
+    come: newest first. Gone when the form clock closes it (with a message:
+    form_tick), when the dates pass, when the volunteer starts the same kind
+    of report again or taps Forget it. (Approved swaps have their own line.)"""
     now, today, out = _utcnow(), _today(), []
     for r in reversed(u.get("requests") or []):
         if (r.get("status") != "opened" or r.get("rid") or r.get("gone") or r.get("swap") or r.get("swap_aid")
-                or not r.get("form_url")):
+                or not r.get("form_url") or (r.get("fc") or {}).get("closed")):
             continue
         created = _created(r)
         first, last = _rec_dates(r)
@@ -4770,8 +5453,8 @@ def unsent_forms(u: dict) -> list:
             continue  # never offer a form for a day that is over
         if created.tzinfo is not None and now.tzinfo is None:
             created = created.replace(tzinfo=None)
-        if abs(now - created) > UNSENT_KEEP:
-            continue
+        if abs(now - created) > FORM_LEGACY:
+            continue  # (r5 vol: no silent end after 24 hours any more; the form clock closes it with a message)
         out.append(r)
     return out
 
@@ -4779,18 +5462,34 @@ def unsent_forms(u: dict) -> list:
 def _unsent_line(r: dict) -> str:
     when = _esc(_rec_when(r))
     if r.get('kind') == 'back_in':
-        return T("⚠️ <b>Not sent yet:</b> you can come {when}", when=when)
-    return T("⚠️ <b>Not sent yet:</b> {when}", when=when)
+        return T("🟡 <b>Waiting for the form:</b> you can come {when}", when=when)
+    return T("🟡 <b>Waiting for the form:</b> {when}", when=when)
 
 
 def _unsent_rows(r: dict, when: str = "") -> list:
     """The form button and "Forget it" of a form not sent yet; `when` names
     the shift on both when there is more than one form on the screen."""
+    return [[{"text": _form_label(when), "url": r["form_url"]}],
+            [{"text": _forget_label(when), "callback_data": f"unsent:no:{r['ref']}"}]]
+
+
+def _form_label(when: str = "") -> str:
+    """'👉 Open form and press Submit', with the shift after it only when the
+    whole label still fits on the button (the line above the buttons always
+    names the shift; a label that is cut loses the date anyway)."""
     if when:
-        return [[{"text": T("👉 Open form and press Submit · {when}", when=when), "url": r["form_url"]}],
-                [{"text": T("❌ Forget it · {when}", when=when), "callback_data": f"unsent:no:{r['ref']}"}]]
-    return [[{"text": T_dyn(_FORM_BTN), "url": r["form_url"]}],
-            [{"text": T_dyn(FORGET_BTN), "callback_data": f"unsent:no:{r['ref']}"}]]
+        label = T("👉 Open form and press Submit · {when}", when=when)
+        if _fits_button(label):
+            return label
+    return T_dyn(_FORM_BTN)
+
+
+def _forget_label(when: str = "") -> str:
+    if when:
+        label = T("❌ Forget it · {when}", when=when)
+        if _fits_button(label):
+            return label
+    return T_dyn(FORGET_BTN)
 
 
 def _after_new_request(u: dict, ref) -> None:
@@ -4980,12 +5679,16 @@ def _old_absence(u: dict) -> "dict | None":
 
 # ---- the menu ------------------------------------------------------------------
 
-def _menu_parts(u: dict, hello: str, swap_lines: str, swap_rows: list):
+def _menu_parts(u: dict, hello: str, swap_lines: str, swap_rows: list, top=None):
     """Text and buttons of the menu: one status block of at most three short
     lines (things that need a tap first), at most seven buttons, never the
     same label twice. Everything that does not fit is in My absences."""
     note = u.pop("_menu_note", "")
     lines, ctx, soft = [], [], []
+    if top:
+        # swap direct: another volunteer's question is the first line and the first button until it is answered
+        lines += top[0]
+        ctx += top[1]
     unsent = unsent_forms(u)
     if unsent:
         twin = any(isinstance(b, dict) and b.get("url") for row in swap_rows for b in row)
@@ -5005,7 +5708,7 @@ def _menu_parts(u: dict, hello: str, swap_lines: str, swap_rows: list):
     for old in _half_changed(u) if can_cancel else []:
         if any(x.get("kind") == "back_in" and old["ref"] in (x.get("cancels"), x.get("trims")) for x in unsent):
             continue  # its cancel form is the "Not sent yet" line above
-        lines.append(T("⚠️ You are also still marked off for {when}.", when=_esc(_rec_when(old, button=True))))
+        lines.append(T("⚠️ You are also still marked off for {when}.", when=_esc(_rec_when(old, button="line"))))
         soft.append([(T("↩️ I can come · {when}", when=_rec_when(old, button=True)), f"latest:cancel:{old['ref']}")])
     latest = latest_absence(u)
     back = latest_back_in(u)
@@ -5042,23 +5745,36 @@ def _menu_parts(u: dict, hello: str, swap_lines: str, swap_rows: list):
     if len(ctx) + len(base) > MENU_MAX_BUTTONS:
         base = [row for row in base if row[0][1] != "entry:cancel"]
     room = max(0, MENU_MAX_BUTTONS - len(base))
-    kept, cut, i = [], [], 0
-    while i < len(ctx):
-        # a form button and the stop button under it stay together: both on the menu, or both in My absences
-        pair = isinstance(ctx[i][0], dict) and ctx[i][0].get("url") and i + 1 < len(ctx)
-        if not pair and not isinstance(ctx[i][0], dict) and ctx[i][0][1] == "change:new" and i + 1 < len(ctx):
-            pair = True  # "Report the new dates" and "No new dates"
-        group = ctx[i:i + (2 if pair else 1)]
-        i += len(group)
-        if cut or len(kept) + len(group) > room or not SHOW_MY_ABSENCES:
-            cut += group
-        else:
-            kept += group
-    if not SHOW_MY_ABSENCES:
-        kept, cut = ctx[:room], []  # (no My absences to put the rest behind)
+
+    def split(space):
+        kept, cut, i = [], [], 0
+        while i < len(ctx):
+            # a form button and the stop button under it stay together: both on the menu, or both behind it
+            pair = isinstance(ctx[i][0], dict) and ctx[i][0].get("url") and i + 1 < len(ctx)
+            if not pair and not isinstance(ctx[i][0], dict) and ctx[i][0][1] == "change:new" and i + 1 < len(ctx):
+                pair = True  # "Report the new dates" and "No new dates"
+            group = ctx[i:i + (2 if pair else 1)]
+            i += len(group)
+            if cut or len(kept) + len(group) > space:
+                cut += group
+            else:
+                kept += group
+        return kept, cut
+
+    kept, cut = split(room)
+    more = []
+    if cut and not SHOW_MY_ABSENCES:
+        # open items: no My absences to put the rest behind -> one "📋 More…" button that opens the list of
+        # what is waiting (forms not sent, swaps in progress). It takes one of the menu's seven places.
+        room = max(0, room - 1)
+        kept, cut = split(room)
+        more = [[(T_dyn(MENU_MORE), "mine:todo")]]
     seen, rows = set(), []
-    for row in (kept + soft)[:room] + base:
-        label = row[0]["text"] if isinstance(row[0], dict) else row[0][0]
+    for row in (kept + soft)[:room] + more + base:
+        # (the same label twice only for two different forms whose date did not fit on the button:
+        #  they stand in the order of the lines above)
+        label = ((row[0]["text"], row[0].get("url") or row[0].get("callback_data")) if isinstance(row[0], dict)
+                 else row[0][0])
         if label not in seen:
             seen.add(label)
             rows.append(row)
@@ -5069,11 +5785,13 @@ def _menu_parts(u: dict, hello: str, swap_lines: str, swap_rows: list):
     test = ""
     if _TEST_TODAY:  # UAT only
         test = "\n" + T("<i>Test mode: today is treated as {date}.</i>",
-                        date=_TEST_TODAY.strftime('%a %b %d, %Y') if current_lang() == "en" else _nice_y(_TEST_TODAY))
+                        date=_nice_y(_TEST_TODAY))  # (open items 9: was 'Thu Dec 24, 2026', not the bot's date format)
     block = "\n".join(lines[:MENU_MAX_LINES])
     if SHOW_MY_ABSENCES and (cut or len(lines) > MENU_MAX_LINES):
         # (still at most three lines: the last one says where the rest is)
         block = "\n".join(lines[:MENU_MAX_LINES - 1] + [T("👉 More is waiting in 🗓 My absences.")])
+    elif more:
+        block = "\n".join(lines[:MENU_MAX_LINES - 1] + [T("👉 More is waiting: tap 📋 More…")])
     text = (hello + (note + "\n" if note else "") + (block + "\n\n" if block else "")
             + T("What do you need to do?") + who + test)
     return text, rows
@@ -5081,10 +5799,11 @@ def _menu_parts(u: dict, hello: str, swap_lines: str, swap_rows: list):
 
 # ---- My absences -----------------------------------------------------------------
 
-def _mine_rows(u: dict, start: int, twin: bool = False):
+def _mine_rows(u: dict, start: int, twin: bool = False, absences: bool = True):
     """Lines and buttons of My absences: forms not sent yet, then one row per
-    shift with what is true for it now. Returns (lines, rows, start, more)."""
-    recs = active_shifts(u)
+    shift with what is true for it now (absences=False: the forms only).
+    Returns (lines, rows, start, more)."""
+    recs = active_shifts(u) if absences else []
     total = len(recs)
     start = start if 0 <= start < total else 0
     recs = recs[start:start + MY_ABSENCES_MAX]
@@ -5097,7 +5816,7 @@ def _mine_rows(u: dict, start: int, twin: bool = False):
     for r in recs:
         line = _status_line(u, r)
         if SWAP_ENABLED and r.get("swap"):
-            line = T("{line} · 🔁 swap for {shift}", line=line, shift=_esc(_take_words(r.get("swap_take"), r['swap'])))
+            line = T("{line} · 🔁 swap for {shift}", line=line, shift=_esc(_take_words(r.get("swap_take"), r['swap'], r)))
         lines.append(line)
         if not cancel_enabled():
             continue
@@ -5515,13 +6234,13 @@ _TRADE_MENU = (N("🏠 Menu"), "trade:menu")
 # coordinators' group. Empty = anyone in the group (as before).
 SWAP_APPROVERS = {int(x) for x in re.split(r"[,;\s]+", os.environ.get("SWAP_APPROVERS", "")) if x.lstrip("-").isdigit()}
 _FORM_BTN = N("👉 Open form and press Submit")
-_LAST_STEP = N("Last step: tap 👉 below, then press <b>Submit</b> on the form.")
+_LAST_STEP = N("Tap 👉 below, then press the <b>Submit</b> button at the very bottom of the form. Nothing changes before that.")
 _STALE_BUTTON = N("That button is from an earlier step.")
 _STEP1_TEXT = N("<b>Step 1 of 3.</b> Which day is the shift you <b>can't do</b>? Tap the date:")
 _STEP2_TEXT = N("<b>Step 2 of 3.</b> Which day do you want <b>instead</b>? Tap the date:")
 # First words of the message that hands a volunteer the form button of a swap (see _swap_deliver).
-LEAD_APPROVED = N("✅ Approved by {name}.")
-LEAD_NOT_SENT = N("⚠️ <b>Not sent yet.</b>")
+LEAD_APPROVED = N("⚠️ <b>Approved by {name}, but NOT done yet:</b> one more step.")
+LEAD_NOT_SENT = N("⚠️ <b>NOT done yet:</b> one more step.")
 LEAD_SAID_YES = N("🤝 {name} said <b>Yes</b>.")
 
 
@@ -5566,7 +6285,150 @@ def _shift_text(day_text: str, part: str, button: bool = False) -> str:
     return T("{day} · {part}", day=_nice(day_text), part=_part_name(part))
 
 
-def _take_words(take, fallback: str = "") -> str:
+# ---- shifts that EARLIER builds stored as English words -------------------------
+# Records made before "sum" / "swap_take" / "want_day" existed hold their shift
+# as the text that build showed ("Tue, Dec 29 · Afternoon (PM)", "Wed, Dec 30 ·
+# AM", "Mon, Jan 4 to Sun, Jan 10, 2027", "Wed, Dec 30 Morning → Afternoon",
+# "... (swap with Mina Desai)"). Shown as stored, that is English inside a
+# Gujarati screen and a date without its year after New Year. So: read the
+# text back into dates and parts and word it now, for whoever reads it. A
+# text that cannot be read is shown exactly as it was stored.
+_OLD_DATE = (r"(?P<wd{n}>Mon|Tue|Wed|Thu|Fri|Sat|Sun)[a-z]*,? (?P<mon{n}>Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]* "
+             r"(?P<day{n}>\d{{1,2}})(?:,? (?P<year{n}>20\d\d))?")
+_OLD_PART_WORDS = {"am": "am", "morning (am)": "am", "morning": "am", "am only": "am",
+                   "pm": "pm", "afternoon (pm)": "pm", "afternoon": "pm", "pm only": "pm",
+                   "whole day": "full", "full day": "full"}
+_OLD_PART = r"(?:Morning \(AM\)|Afternoon \(PM\)|Morning|Afternoon|Whole day|Full day|AM only|PM only|AM|PM)"
+_OLD_SHIFT_RE = re.compile(
+    "^" + _OLD_DATE.format(n="") + rf"(?:(?: ·)? (?P<part>{_OLD_PART})| · From (?P<time>.+?))?(?: \(swap with (?P<with>.+)\))?$")
+_OLD_RANGE_RE = re.compile("^" + _OLD_DATE.format(n="1") + r" (?:to|–|-) " + _OLD_DATE.format(n="2") + "$")
+_OLD_SWAP_RE = re.compile(rf"^(?P<give>.+?) → (?P<take>.+)$")
+_OLD_BARE_PART_RE = re.compile(rf"^{_OLD_PART}$")
+_OLD_MONTHS = ("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec")
+_OLD_WEEKDAYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
+
+
+def _old_near(near=None) -> "datetime.date":
+    """The day a stored text's year is worked out from: the record's own
+    date (a date, ISO or M/D/YYYY text, or a record with first / created)."""
+    if isinstance(near, dict):
+        for key in ("first", "last", "created", "at"):
+            try:
+                return datetime.date.fromisoformat(str(near.get(key) or "")[:10])
+            except ValueError:
+                continue
+        return _today()
+    if isinstance(near, datetime.datetime):
+        return near.date()
+    if isinstance(near, datetime.date):
+        return near
+    if isinstance(near, str) and near:
+        try:
+            return datetime.date.fromisoformat(near[:10])
+        except ValueError:
+            return _parse_mdy(near) or _today()
+    return _today()
+
+
+def _old_date(m, n: str, near) -> "datetime.date | None":
+    """One 'Wed, Dec 30[, 2026]' of a stored text as a date. Without a year:
+    the year (the record's own, the one before or the one after) in which
+    that day falls on that weekday, the one nearest the record's date."""
+    month = _OLD_MONTHS.index(m.group("mon" + n)[:3].lower()) + 1
+    day, wd = int(m.group("day" + n)), _OLD_WEEKDAYS.index(m.group("wd" + n)[:3].lower())
+    if m.group("year" + n):
+        years = [int(m.group("year" + n))]
+    else:
+        years = sorted((near.year - 1, near.year, near.year + 1), key=lambda y: abs((datetime.date(y, 6, 30) - near).days))
+    found = []
+    for y in years:
+        try:
+            d = datetime.date(y, month, day)
+        except ValueError:
+            continue
+        if d.weekday() == wd:
+            found.append(d)
+    if not found:
+        return None  # the weekday fits no year near the record: not a text of ours, leave it alone
+    return min(found, key=lambda d: abs((d - near).days))
+
+
+def _old_shift(text, near=None) -> "dict | None":
+    """A stored shift text as data: {"first", "last" (dates), "part" (am / pm
+    / full / ""), "time", "with"}; None when it is not one of the wordings
+    an earlier build produced."""
+    text = " ".join(str(text or "").split())
+    if not text or len(text) > 160:
+        return None
+    near = _old_near(near)
+    m = _OLD_RANGE_RE.match(text)
+    if m:
+        last = _old_date(m, "2", near)
+        first = _old_date(m, "1", last or near)
+        if first is None or last is None or last < first:
+            return None
+        return {"first": first, "last": last, "part": "", "time": "", "with": ""}
+    m = _OLD_SHIFT_RE.match(text)
+    if not m:
+        return None
+    day = _old_date(m, "", near)
+    if day is None:
+        return None
+    return {"first": day, "last": day, "part": _OLD_PART_WORDS.get((m.group("part") or "").lower(), ""),
+            "time": (m.group("time") or "").strip(), "with": (m.group("with") or "").strip(),
+            "short": bool(m.group("part")) and " · " not in text}
+
+
+def _old_words(text, near=None) -> str:
+    """A shift text stored by an earlier build, worded NOW in the current
+    language (dates with today's rule for the year). Anything that cannot be
+    read comes back exactly as stored."""
+    raw = str(text or "")
+    try:
+        m = _OLD_SWAP_RE.match(" ".join(raw.split()))
+        if m:
+            # "Wed, Dec 30 Morning → Afternoon" / "Wed, Dec 30 Morning → Sat, Jan 2 Afternoon"
+            give = _old_shift(m.group("give"), near)
+            if give is None or not give["part"] or give["first"] != give["last"]:
+                return raw
+            take_text = m.group("take").strip()
+            g = (_fmt_date(give["first"]), give["part"])
+            if _OLD_BARE_PART_RE.match(take_text):
+                return _short_swap(g, (g[0], _OLD_PART_WORDS[take_text.lower()]))
+            take = _old_shift(take_text, give["first"])
+            if take is None or not take["part"] or take["first"] != take["last"]:
+                return raw
+            return _short_swap(g, (_fmt_date(take["first"]), take["part"]))
+        got = _old_shift(raw, near)
+        if got is None:
+            return raw
+        if got["first"] != got["last"]:
+            return _nice_range(got["first"], got["last"])
+        day = _fmt_date(got["first"])
+        if got.get("short") and got["part"]:
+            out = _short_shift(day, got["part"])
+        elif got["part"]:
+            out = _shift_text(day, got["part"])
+        elif got["time"]:
+            out = T("{day} · {part}", day=_nice(day), part=T("From {time}", time=got["time"]))
+        else:
+            out = _nice(day)
+        return T("{shift} (swap with {name})", shift=out, name=got["with"]) if got["with"] else out
+    except Exception:  # noqa: BLE001 -- wording an old record must never break a screen
+        logger.exception("An old shift text could not be worded again; shown as stored")
+        return raw
+
+
+def _old_take(instead, near=None):
+    """(M/D/YYYY, am|pm|full) of the shift an old solo-swap record took, from
+    its stored English text; (None, None) when it cannot be read."""
+    got = _old_shift(instead, near)
+    if got is None or not got["part"] or got["first"] != got["last"] or got["with"]:
+        return None, None
+    return _fmt_date(got["first"]), got["part"]
+
+
+def _take_words(take, fallback: str = "", near=None) -> str:
     """The shift somebody takes in a swap, from data ({"day": M/D/YYYY,
     "part": am|pm|full, "with": the other volunteer's name or ""}), in the
     current language: 'Sat, Jan 2 · Afternoon (PM) (swap with Mina Desai)'.
@@ -5574,7 +6436,7 @@ def _take_words(take, fallback: str = "") -> str:
     if isinstance(take, dict) and take.get("day") and take.get("part"):
         shift = _shift_text(take["day"], take["part"])
         return T("{shift} (swap with {name})", shift=shift, name=take["with"]) if take.get("with") else shift
-    return str(fallback or "")
+    return _old_words(fallback, near) if fallback else ""
 
 
 def _partner_shift_words(rec: dict) -> str:
@@ -5582,7 +6444,7 @@ def _partner_shift_words(rec: dict) -> str:
     record), in the current language."""
     if rec.get("partner_day") and rec.get("partner_part"):
         return _shift_text(rec["partner_day"], rec["partner_part"])
-    return str(rec.get("partner_shift") or "")
+    return _old_words(rec.get("partner_shift") or "", rec)
 
 
 def _full_name(u: dict) -> str:
@@ -5612,7 +6474,7 @@ def _req_shift(rec: dict) -> str:
             return _shift_text(_fmt_date(datetime.date.fromisoformat(rec["first"])), key)
         except ValueError:
             pass
-    return rec.get("summary", "")
+    return _old_words(rec.get("summary", ""), rec)
 
 
 def _say_then_menu(chat_id, u, text) -> None:
@@ -5738,7 +6600,7 @@ def ask_swap_how(chat_id, u):
           "🟢 You take: <b>{take}</b>\n\n"
           "Is another volunteer swapping shifts with you?",
           give=_shift_text(sw['give_day'], sw['give_part']), take=_shift_text(sw['want_day'], sw['want_part'])),
-        kb([[(T("👥 Yes, I'm swapping with someone"), "swhow:person")],
+        kb([[(T("👥 Yes, swapping with someone"), "swhow:person")],
             [(T("🙋 No, it's just me"), "swhow:solo")],
             [(T("✏️ Change my choices"), "entry:swap")]]),
     )
@@ -5758,6 +6620,8 @@ def _swap_reask(chat_id, u, keep_month=False) -> bool:
         _ask_swap_want_part(chat_id, u)
     elif step == "swap_how" and _swap_ready(sw):
         ask_swap_how(chat_id, u)
+    elif step == "swap_who" and _swap_ready(sw):
+        ask_swap_who(chat_id, u)
     else:
         return False
     return True
@@ -5797,6 +6661,9 @@ def swap_typed(chat_id, u, text) -> None:
     if step in ("swap_give_day", "swap_want_day"):
         send_message(chat_id, T_dyn(TAP_CALENDAR), kb([[_menu_btn()]]))
         return
+    if step == "swap_who":
+        _who_typed(chat_id, u, text)
+        return
     send_message(chat_id, T("Please tap one of the buttons above."), kb([[_menu_btn()]]))
 
 
@@ -5831,10 +6698,18 @@ def _partner_swaps(chat_id) -> list:
     return out
 
 
-def _swap_conflict(chat_id, u, day, part, links=True):
+def _swap_conflict(chat_id, u, day, part, links=True, skip=None):
     """This volunteer's request already in progress for an overlapping shift:
     (cancel callback, that shift's text), else None. links=False ignores
-    links nobody has answered (a new link replaces those)."""
+    links nobody has answered (a new link replaces those) -- but never a
+    question the bot delivered to a volunteer who has not answered yet:
+    that one is (cancel callback, shift, their first name). skip: the code of
+    the question being answered / attached right now."""
+    for code, t in (u.get("trades") or {}).items():
+        b = users.get(t.get("to")) if _is_chat_id(t.get("to")) else None
+        if (code != skip and b is not None and has_profile(b) and _trade_open(t)
+                and _overlap(t.get("give_day"), t.get("give_part"), day, part)):
+            return f"trade:cancel:{code}", _shift_text(t["give_day"], t["give_part"]), _esc(b.get("first_name") or "")
     for aid, rec in pending_swaps(u):
         if _overlap(rec.get("give_day"), rec.get("give_part"), day, part):
             return f"swdrop:{aid}", _shift_text(rec["give_day"], rec["give_part"])
@@ -5858,28 +6733,25 @@ def _reshow_offer(chat_id, u, closed_code=None) -> None:
 
 
 def _swap_dup_screen(chat_id, hit) -> None:
-    cancel_cb, shift = hit
-    send_message(chat_id, T("You already have a swap for {shift}.", shift=shift),
-                 kb([[(T_dyn(SWAP_CANCEL), f"swstop:{cancel_cb}")], [_menu_btn()]]))
+    cancel_cb, shift = hit[0], hit[1]
+    text = (T("You already asked {name} about {shift}. Wait for their answer, or cancel that swap first.", name=hit[2], shift=shift)
+            if len(hit) > 2 and hit[2] else T("You already have a swap for {shift}.", shift=shift))
+    send_message(chat_id, text, kb([[(T_dyn(SWAP_CANCEL), f"swstop:{cancel_cb}")], [_menu_btn()]]))
 
 
 def _post_to_group(group, text, markup):
     """sendMessage to the coordinators' group. Follows Telegram's 'group was
     upgraded' answer once (the id changes when a group becomes a supergroup).
     Returns (group id used, message id) or (None, None)."""
-    for _ in range(2):
-        result = call("sendMessage", {"chat_id": group, "text": _tag(text), "parse_mode": "HTML",
-                                      "reply_markup": markup}) or {}
-        if result.get("ok"):
-            return group, (result.get("result") or {}).get("message_id")
-        new_id = (result.get("parameters") or {}).get("migrate_to_chat_id")
-        if not new_id:
-            break
-        logger.warning("Approval group was upgraded; set SWAP_APPROVAL_CHAT to the new id (send /chatid there)")
-        for side, gid in list(SWAP_APPROVAL_CHATS.items()):
-            if gid == group:
-                SWAP_APPROVAL_CHATS[side] = new_id
-        group = new_id
+    payload = {"chat_id": group, "text": _tag(text), "parse_mode": "HTML", "reply_markup": markup}
+    result = _gcall("sendMessage", payload) or {}  # r5 group: follows an upgraded group (and remembers the new id)
+    wait = _retry_after(result)
+    if wait is not None and wait <= POST_WAIT_MAX:
+        _pause(wait)  # 429 with a short wait: once more, the volunteer is still here
+        result = _gcall("sendMessage", payload) or {}
+    _crash_tls.refused = None if result.get("ok") else result
+    if result.get("ok"):
+        return _gid(group), (result.get("result") or {}).get("message_id")
     return None, None
 
 
@@ -5923,8 +6795,15 @@ def _swap_submit(chat_id, u, give_day, give_part, kind, instead, reason, partner
             if used is not None:
                 posts.append([used, msg_id])
         if not posts:
+            if rec.get("held"):
+                # r5 group: the group refuses the bot (removed, no rights). The swap is KEPT and posted
+                # as soon as the group can be reached again; the caller says so, honestly.
+                logger.error("Swap approval post refused by the group; the swap is kept and posted later")
+                return aid, rec
             logger.error("Swap approval post failed; nothing sent")
             return None, None
+        rec.pop("held", None)
+        rec.pop("_posting", None)
         rec["posts"] = posts
         rec["group"], rec["msg"] = posts[0]
         if _group_pending:
@@ -6174,27 +7053,34 @@ def _swap_menu(chat_id, u: dict):
         # "approved" only when a coordinator really approved it (no group: "ready").
         hit = _swap_appr(r)
         short = (_my_short(hit[0], hit[2], hit[3]) if hit
-                 else T("{give} → {take}", give=shift, take=_esc(_take_words(r.get("swap_take"), r.get("swap")))))
-        found.append((T("⚠️ Swap approved. <b>Not sent yet</b>: {swap}", swap=short) if r.get("swap_group")
-                      else T("⚠️ Swap ready. <b>Not sent yet</b>: {swap}", swap=short),
+                 else T("{give} → {take}", give=shift, take=_esc(_take_words(r.get("swap_take"), r.get("swap"), r))))
+        found.append((T("🟡 Swap approved, NOT done yet. <b>Waiting for the form:</b> {swap}", swap=short) if r.get("swap_group")
+                      else T("🟡 Swap NOT done yet. <b>Waiting for the form:</b> {swap}", swap=short),
                       [{"text": T_dyn(_FORM_BTN), "url": _unsent_url(u, r)}], f"swcancel:{r['swap_aid']}",
                       _shift_text(r["single_day"], part, True)))
     for aid, rec in pending_swaps(u):
-        found.append((T("🟡 Swap waiting for a coordinator: {swap}", swap=_my_short(chat_id, rec, 'a')), None, f"swdrop:{aid}",
+        found.append(((T("⚠️ Swap <b>NOT sent yet</b>, I can't reach the coordinators: {swap}", swap=_my_short(chat_id, rec, 'a'))
+                       if _swap_held(rec) else
+                       T("🟡 Swap waiting for a coordinator: {swap}", swap=_my_short(chat_id, rec, 'a'))), None, f"swdrop:{aid}",
                       _shift_text(rec["give_day"], rec["give_part"], True)))
     for code, t in (u.get("trades") or {}).items():
         if not _trade_open(t):
             continue
         short = T("{mine} ↔ {theirs}", mine=_short_shift(t['give_day'], t['give_part']),
                   theirs=_short_shift(t['want_day'], t['want_part']))
-        found.append((T("🟡 Swap waiting for the other volunteer: {swap}", swap=short), None, f"trade:cancel:{code}",
+        b = users.get(t.get("to")) if _is_chat_id(t.get("to")) else None
+        found.append((T("🟡 Swap waiting for {name}: {swap}", name=_esc(b.get("first_name") or ""), swap=short)
+                      if b is not None and has_profile(b) and b.get("first_name") else
+                      T("🟡 Swap waiting for the other volunteer: {swap}", swap=short), None, f"trade:cancel:{code}",
                       _shift_text(t["give_day"], t["give_part"], True)))
     for a_chat, a, _aid, rec in _partner_swaps(chat_id):
         p = rec["partner"]
         if rec.get("status") != "pending" or not rec.get("trade") or not _dates_ok(rec.get("give_day"), p.get("day")):
             continue
-        found.append((T("🟡 Swap with {name} waiting for a coordinator: {swap}", name=_esc(_full_name(a)),
-                        swap=_my_short(a_chat, rec, 'b')),
+        found.append(((T("⚠️ Swap <b>NOT sent yet</b>, I can't reach the coordinators: {swap}", swap=_my_short(a_chat, rec, 'b'))
+                       if _swap_held(rec) else
+                       T("🟡 Swap with {name} waiting for a coordinator: {swap}", name=_esc(_full_name(a)),
+                         swap=_my_short(a_chat, rec, 'b'))),
                       None, f"trade:out:{rec['trade']}", _shift_text(p["day"], p["part"], True)))
     lines, rows = "", []
     forms = sum(1 for f in found if f[1])
@@ -6203,7 +7089,7 @@ def _swap_menu(chat_id, u: dict):
         if row:
             if forms > 1:
                 # two forms on one screen never carry the same label (the menu shows a label once)
-                row = [dict(row[0], text=T("👉 Open form and press Submit · {when}", when=shift))]
+                row = [dict(row[0], text=_form_label(shift))]
             rows.append(row)
         rows.append([(T("❌ Cancel this swap · {shift}", shift=shift) if len(found) > 1 else T_dyn(SWAP_CANCEL),
                       f"swstop:{cancel_cb}")])
@@ -6261,6 +7147,14 @@ def _swap_solo(chat_id, u) -> None:
             kind, reason = "day", f"SWAP: wants {instead} instead. Please add to that shift."
     aid, rec = _swap_submit(chat_id, u, give_day, give_part, kind, instead, reason,
                             want=(sw["want_day"], sw["want_part"]))
+    if rec is not None and rec.get("held"):
+        reset_answers(u)
+        send_message(chat_id, T("⚠️ I can't reach the coordinators right now. Your swap is <b>NOT sent</b>.") + "\n"
+                     + T("🔴 You give up: {shift}", shift=_shift_text(give_day, give_part)) + "\n"
+                     + T("🟢 You take: {shift}", shift=_shift_text(sw["want_day"], sw["want_part"])) + "\n"
+                     + T("Please contact a coordinator directly. I will keep trying, and I will message you here when it is sent."),
+                     kb([[(T_dyn(SWAP_CANCEL), f"swstop:swdrop:{aid}")], [_menu_btn()]]))
+        return
     if rec is None:
         # Step 3 again, one tap to retry; the swap in progress is kept (also
         # past the 30-minute step expiry: the message asks to come back later).
@@ -6299,9 +7193,9 @@ def withdraw_swap(chat_id, u, aid) -> None:
                  kb([[_menu_btn()]]))
     partner = rec.get("partner")
     if partner and partner.get("chat") in users:
-        with use_lang(lang_for(partner["chat"])):
-            send_message(partner["chat"], T("❌ {name} cancelled the swap. Your shift is unchanged.",
-                                            name=html.escape(_full_name(u), quote=False)), kb([[_menu_btn()]]))
+        # (somebody who is not at the phone: kept and retried if Telegram refuses it, worded for them)
+        _tell(partner["chat"], _L(N("❌ {name} cancelled the swap. Your shift is unchanged."),
+                                  name=html.escape(_full_name(u), quote=False)), _L_MENU_ROW, key=f"swdrop:{aid}:b")
     if u.get("step") == "swap_how" and _swap_ready(u.get("_swap") or {}):
         # Came from "You already have a swap": back to Step 3.
         ask_swap_how(chat_id, u)
@@ -6356,7 +7250,7 @@ def handle_approval_tap(group_chat, message_id, data, from_user) -> str:
             who = f"{from_user.get('first_name', '')} {from_user.get('last_name', '')}".strip() or "a coordinator"
             rec["status"] = "approved" if verdict == "yes" else "declined"
             rec["by"] = who
-            rec["by_first"] = str(from_user.get("first_name") or "").strip() or who
+            rec["by_first"] = _by_first(from_user, who)  # r5 group: + last initial when two share a first name
             rec["by_id"] = from_user.get("id")
             rec["at"] = _utcnow().isoformat(timespec="seconds")
             rec["undo_btn"] = True
@@ -6366,9 +7260,8 @@ def handle_approval_tap(group_chat, message_id, data, from_user) -> str:
     _refresh_post(v_chat, aid, rec, (group_chat, message_id))
     if expired:
         for c, day, part in people:
-            with use_lang(lang_for(c)):
-                send_message(c, T("Your swap for {shift} expired because nobody answered in time.",
-                                  shift=_shift_text(day, part)), kb([[_menu_btn()]]))
+            _tell(c, _L(N("Your swap for {shift} expired because nobody answered in time."), shift=_L_shift(day, part)),
+                  _L_MENU_ROW, key=f"swexp:{aid}:{c}")
         return "This swap expired: that date has passed."
     safe_who = html.escape(who, quote=False)
     names = " and ".join(str(p["name"]).split(" ")[0] for p in _swap_people(v_chat, rec))
@@ -6384,8 +7277,9 @@ def handle_approval_tap(group_chat, message_id, data, from_user) -> str:
     return f"Approved. {names} got the form to send."
 
 
-def _expire_swaps(chat_id, u) -> None:
-    """Called on every update from a volunteer: a swap of theirs (asked or
+def _expire_swaps(chat_id, u, here: bool = True) -> None:
+    """Called on every update from a volunteer (and, r5 group, once a minute
+    for everybody with here=False: nobody is at the phone): a swap of theirs (asked or
     agreed to) that is still waiting, or approved but never submitted, and
     whose day has passed is closed once. Both volunteers are told and the
     group's post is marked."""
@@ -6417,10 +7311,21 @@ def _expire_swaps(chat_id, u) -> None:
         if partner and partner.get("chat") in users:
             people.append((partner["chat"], partner["day"], partner["part"]))
         for c, day, part in people:
-            with use_lang(lang_for(c)):
-                send_message(c, T("Your swap for {shift} expired.", shift=_shift_text(day, part)),
-                             None if c == chat_id else kb([[_menu_btn()]]))
+            if c == chat_id and here:  # the one who is here right now: one line above whatever they asked for
+                with use_lang(lang_for(c)):
+                    send_message(c, T("Your swap for {shift} expired.", shift=_shift_text(day, part)))
+            elif was == "pending" and not here:
+                # (the minute tick: nobody answered and nobody is at the phone -- said plainly)
+                _tell(c, [_L(N("Your swap for {shift} expired because nobody answered in time."), shift=_L_shift(day, part)), " ",
+                          _L(N("Your shift is unchanged."))], _L_MENU_ROW, key=f"swexp:{aid}:{c}")
+            else:
+                _tell(c, _L(N("Your swap for {shift} expired."), shift=_L_shift(day, part)), _L_MENU_ROW, key=f"swexp:{aid}:{c}")
         _refresh_post(a_chat, aid, rec)
+
+
+def _again_rows(code) -> list:
+    """[🔁 Ask someone else] [🏠 Menu] under a notice for the volunteer who asked, as data (worded when it is sent)."""
+    return [[[_L(N("🔁 Ask someone else")), f"trade:again:{code}"]], [[_L(_TRADE_MENU[0]), _TRADE_MENU[1]]]]
 
 
 def _find_trade(code: str):
@@ -6463,6 +7368,8 @@ def _trade_closed_text(chat_id, found) -> "str | None":
         if t.get("with") == chat_id:
             return None
         return T("{name} already arranged this swap with someone else, so it is no longer open.", name=first)
+    if status == "said_no" and chat_id in (t.get("no") or []):
+        return T("You already said No to this swap.")
     if status != "open":
         return T("This swap was cancelled.")
     if not _dates_ok(t.get("give_day"), t.get("want_day")):
@@ -6487,7 +7394,7 @@ def _trade_said_yes(chat_id, found, code) -> None:
     elif status == "approved":
         mine = next((r for r in _approved_unsent(me) if r.get("swap_aid") == aid), None)
         if mine is not None:
-            send_message(chat_id, T("You already said Yes. ✅ The swap is approved.") + " " + T_dyn(_LAST_STEP),
+            send_message(chat_id, T("You already said Yes. ⚠️ The swap is approved, but <b>NOT done yet</b>.") + " " + T_dyn(_LAST_STEP),
                          _form_markup(_unsent_url(me, mine), aid))
         elif (rec.get("todo") or {}).get("state") == "done":
             send_message(chat_id, T("✅ This swap is done. Your new shift is confirmed: {shift}.",
@@ -6501,28 +7408,35 @@ def _trade_said_yes(chat_id, found, code) -> None:
         send_message(chat_id, T("This swap was cancelled."), kb([[_trade_menu()]]))
 
 
-def start_trade_offer(chat_id, u, shifts=None):
-    """Make the link the volunteer sends to the person they swap with.
-    shifts: reuse these two shifts ("Ask someone else") instead of the swap
-    being built."""
-    sw = shifts or u["_swap"]
+def _trade_precheck(chat_id, u, sw, fresh=True, skip=None) -> bool:
+    """A two-person swap for these shifts may be started (or go on). False:
+    the reason is on screen (already approved / already has a swap for that
+    shift / already asked somebody)."""
     ready = _approved_hit(u, sw["give_day"], sw["give_part"])
     if ready is not None:
-        if shifts is None:
+        if fresh:
             reset_answers(u)
         _approved_screen(chat_id, u, ready)
-        return
-    hit = _swap_conflict(chat_id, u, sw["give_day"], sw["give_part"], links=False)
+        return False
+    hit = _swap_conflict(chat_id, u, sw["give_day"], sw["give_part"], links=False, skip=skip)
     if hit:
         _swap_dup_screen(chat_id, hit)
-        return
+        return False
+    return True
+
+
+def _trade_create(chat_id, u, sw) -> str:
+    """The record of a two-person swap that waits for the other volunteer's
+    answer. Returns its code (the link is t.me/<bot>?start=trade_<code>)."""
+    replaced = []
     with _req_lock:
         trades = u.setdefault("trades", {})
-        for t in trades.values():
+        for old, t in trades.items():
             # A second link for the same shift replaces the first.
             if t.get("status") == "open" and _overlap(t.get("give_day"), t.get("give_part"),
                                                       sw["give_day"], sw["give_part"]):
                 t["status"] = "replaced"
+                replaced.append((old, t))
         while True:
             code = secrets.token_urlsafe(8)[:10].replace("-", "x").replace("_", "y")
             if code not in _trade_index:
@@ -6537,23 +7451,50 @@ def start_trade_offer(chat_id, u, shifts=None):
             old = next(iter(trades))
             trades.pop(old)
             _trade_index.pop(old, None)
-    give = _shift_text(sw["give_day"], sw["give_part"])
-    want = _shift_text(sw["want_day"], sw["want_part"])
+    for old, t in replaced:
+        _trade_closed(chat_id, u, old, t)
+    return code
+
+
+def _link_rows(u: dict, code: str, t: dict) -> tuple:
+    """(button rows, how-to sentence) of the screen that hands the volunteer
+    who asks the link to send: 📤 share, 👥 choose them here, ❌, 🏠."""
     name = bot_username()
     rows = []
     if name:
         link = f"https://t.me/{name}?start=trade_{code}"
         share = "https://t.me/share/url?" + urllib.parse.urlencode(
-            {"url": link, "text": _share_text(u, sw)},
+            {"url": link, "text": _share_text(u, t)},
             quote_via=urllib.parse.quote,
         )
         rows.append([{"text": T("📤 Send the question to them"), "url": share}])
-        how = T("Tap the button below and choose the volunteer you're swapping with. "
-                "They only have to answer <b>Yes</b> or <b>No</b>.")
+        how = T("Tap the button below, choose the volunteer you're swapping with, <b>then press Send ➤</b>. "
+                "Nothing is sent until you press Send. They only have to answer <b>Yes</b> or <b>No</b>.")
     else:
         how = T("Ask the other volunteer to send this to this bot:\n<code>/trade {code}</code>", code=code)
+    rows.append([{"text": T("👥 Didn't get it? Choose them"), "callback_data": f"trade:pick:{code}"}])
     rows.append([{"text": T_dyn(SWAP_CANCEL), "callback_data": f"swstop:trade:cancel:{code}"}])
     rows.append([{"text": T("🏠 Menu"), "callback_data": "trade:menu"}])
+    return rows, how
+
+
+def start_trade_offer(chat_id, u, shifts=None, code=None):
+    """Make the link the volunteer sends to the person they swap with (the
+    fallback when the bot cannot deliver the question itself). shifts: reuse
+    these two shifts instead of the swap being built; code: the link of this
+    swap exists already (show its screen again)."""
+    sw = shifts or u["_swap"]
+    t = (u.get("trades") or {}).get(code) if code else None
+    if t is None:
+        if not _trade_precheck(chat_id, u, sw, fresh=shifts is None):
+            return
+        code = _trade_create(chat_id, u, sw)
+        t = u["trades"][code]
+    with _req_lock:
+        t["link"] = True
+    give = _shift_text(t["give_day"], t["give_part"])
+    want = _shift_text(t["want_day"], t["want_part"])
+    rows, how = _link_rows(u, code, t)
     if shifts is None:
         reset_answers(u)
     send_message(
@@ -6565,6 +7506,425 @@ def start_trade_offer(chat_id, u, shifts=None):
     )
 
 
+# ---- swap direct: the bot delivers the question itself --------------------------------
+# The link (t.me/<bot>?start=trade_<code>) only reaches the bot when the other
+# volunteer taps Telegram's START button after opening it; somebody who already
+# has a chat with the bot sees that chat and nothing else. So after "Yes, I'm
+# swapping with someone" the bot asks WHO, and when that person is a signed-up
+# volunteer of the same side it sends them the Yes / No question itself.
+#   step "swap_who"; u["_swap"] holds the two shifts (and "code" when the
+#   swap's record exists already: "Didn't get it? Choose them").
+#   trade record: "to" = the asked volunteer's chat id (may be somebody who
+#   has not signed up yet: they see the question right after sign-up),
+#   "to_phone" = the typed number of somebody the bot does not know yet,
+#   "to_at" = when they were asked, "asks" = how many times,
+#   "reminded" / "late" = the one reminder to them / the one notice to the asker.
+WHO_TRIES_MAX = 5                                  # phone numbers one volunteer may try ...
+WHO_TRIES_WINDOW = datetime.timedelta(hours=1)     # ... within this long
+ASK_REMIND_AFTER = datetime.timedelta(hours=3)     # one reminder to the asked volunteer
+ASK_LATE_AFTER = datetime.timedelta(hours=24)      # the asker is told once: no answer yet
+_OFFER_TEXT = N("<b>{name} asks: can you swap shifts?</b>\n\n"
+                "🔴 You give up: <b>{give}</b> ({first} takes it)\n"
+                "🟢 You take: <b>{take}</b> ({first}'s shift)\n\n"
+                "Is that OK?")
+_WHO_BTN = N("👥 Choose from my contacts")
+_YES_BTN = N("✅ Yes")
+_NO_BTN = N("❌ No")
+_ANSWER_BTN = N("👉 Answer")
+_OTHER_SIDE = N("Sorry, this swap can't be done here. That volunteer is on the {theirs} schedule and you are on the "
+                "{yours} schedule. The two schedules are separate, so a shift can only be swapped with a "
+                "volunteer on your own side.")
+
+
+def _phone_key(phone) -> str:
+    """A phone number as it is compared: digits only, US numbers with their 1."""
+    d = "".join(ch for ch in i18n.gu_digits(str(phone or "")) if ch in "0123456789")
+    return "1" + d if len(d) == 10 else d
+
+
+def _who_kb() -> dict:
+    """The keyboard key that opens Telegram's own list of the volunteer's
+    chats and contacts (KeyboardButtonRequestUsers): the bot is told who was
+    picked (message.users_shared), nothing else."""
+    return {"keyboard": [[{"text": T_dyn(_WHO_BTN),
+                           "request_users": {"request_id": 1, "user_is_bot": False, "max_quantity": 1}}]],
+            "resize_keyboard": True, "is_persistent": True}
+
+
+def ask_swap_who(chat_id, u, note: str = "") -> None:
+    """Who are you swapping with? Two messages, because a message carries
+    either the keyboard key or inline buttons: the question with the key
+    👥 Choose from my contacts, then the other ways out as buttons."""
+    sw = u["_swap"]
+    u["step"] = "swap_who"
+    u["_rk"] = True
+    code = sw.get("code")
+    result = _send_now(chat_id, _with_note(note, T("<b>Who are you swapping with?</b>\n"
+                                                   "Tap <b>👥 Choose from my contacts</b> at the bottom of the screen and pick them.\n"
+                                                   "Or type their phone number here.")), _who_kb())
+    if (_refusal(result) or {}).get("final"):
+        # Telegram does not take the key (it answered 400): the question without it, so nobody is told to tap a key that is not there.
+        logger.error("Telegram refused the keyboard key of the swap question (HTTP %s); asked without it", result.get("error_code"))
+        u.pop("_rk", None)
+        send_message(chat_id, _with_note(note, T("<b>Who are you swapping with?</b>\nType their phone number here.")))
+    rows = [[(T("🔗 Send a link instead"), "swwho:link")],
+            [(T_dyn(SWAP_CANCEL), f"swstop:trade:cancel:{code}" if code else "swstop:who")],
+            [_trade_menu()]]
+    send_message(chat_id, T("Can't find them? Send them a link instead."), kb(rows))
+
+
+def _who_again(chat_id, u, note: str) -> None:
+    """One sentence, and the question stays open (the keyboard key is still there)."""
+    send_message(chat_id, note, kb([[(T("🔗 Send a link instead"), "swwho:link")], [_trade_menu()]]))
+
+
+def _who_by_phone(chat_id, phone_key: str):
+    """Chat id of the signed-up volunteer with this full phone number (the
+    asker themself only when nobody else has it), else None."""
+    hits = []
+    with _req_lock:
+        for c, x in list(users.items()):
+            if has_profile(x) and _phone_key(x.get("phone")) == phone_key:
+                hits.append(c)
+    others = [c for c in hits if c != chat_id]
+    me = users.get(chat_id) or {}
+    same = [c for c in others if (users.get(c) or {}).get("side") == me.get("side")]
+    return (same or others or hits or [None])[0]
+
+
+def _who_try(u: dict) -> bool:
+    """Count one phone number tried. False: too many within the hour (so the
+    bot cannot be used to find out whose number is a volunteer's)."""
+    now = _utcnow()
+    tries = [t for t in (u.get("_who_tries") or []) if isinstance(t, str) and (_when(t) or now) > now - WHO_TRIES_WINDOW]
+    ok = len(tries) < WHO_TRIES_MAX
+    if ok:
+        tries.append(now.isoformat(timespec="seconds"))
+    u["_who_tries"] = tries
+    return ok
+
+
+def _who_typed(chat_id, u, text) -> None:
+    """Typed while "Who are you swapping with?" is open: a phone number (all
+    ten digits), or something the bot cannot use."""
+    phone = _typed_phone(text)
+    labels = set()
+    for code in i18n.LANGS:
+        with use_lang(code):
+            labels.add(T_dyn(_WHO_BTN))
+    if text.strip() in labels:
+        # The key came back as plain text: this Telegram app cannot open the list of contacts (a very old app).
+        _who_again(chat_id, u, T("The list of contacts can't be opened on this phone. Type their phone number here, "
+                                 "or send them a link instead."))
+        return
+    if not phone:
+        digits = any(ch in "0123456789" for ch in i18n.gu_digits(text))
+        _who_again(chat_id, u, T("Please type the full phone number, all 10 digits, like <b>929 555 0100</b>.") if digits else
+                   T("Tap <b>👥 Choose from my contacts</b> at the bottom of the screen, or type their phone number."))
+        return
+    _who_phone(chat_id, u, _phone_key(phone))
+
+
+def _who_phone(chat_id, u, phone_key: str) -> None:
+    if not _who_try(u):
+        _who_again(chat_id, u, T("That was too many phone numbers. Please try again in an hour, "
+                                 "or tap <b>👥 Choose from my contacts</b> at the bottom of the screen."))
+        return
+    _who_picked(chat_id, u, _who_by_phone(chat_id, phone_key), phone_key=phone_key)
+
+
+def _who_contact(chat_id, u, contact: dict) -> None:
+    """A contact card sent while "Who are you swapping with?" is open: it is
+    the OTHER volunteer's (found by Telegram id, else by the full number)."""
+    owner = contact.get("user_id")
+    if _is_chat_id(owner) and (owner == chat_id or has_profile(users.get(owner) or {})):
+        _who_picked(chat_id, u, owner)
+        return
+    phone_key = _phone_key(contact.get("phone_number"))
+    if len(phone_key) < 10:
+        _who_again(chat_id, u, T("Please type the full phone number, all 10 digits, like <b>929 555 0100</b>."))
+        return
+    if not _who_try(u):
+        _who_again(chat_id, u, T("That was too many phone numbers. Please try again in an hour, "
+                                 "or tap <b>👥 Choose from my contacts</b> at the bottom of the screen."))
+        return
+    found = _who_by_phone(chat_id, phone_key)
+    _who_picked(chat_id, u, found if found is not None else (owner if _is_chat_id(owner) else None), phone_key=phone_key)
+
+
+def handle_users_shared(chat_id, u, message: dict, from_user=None) -> None:
+    """Telegram's answer to the key 👥 Choose from my contacts: message.users_shared
+    {"request_id", "users": [{"user_id", ...}]} (Bot API 7.2; 7.0 had
+    "user_ids": [...]; before that message.user_shared {"request_id", "user_id"})."""
+    picked = None
+    shared = message.get("users_shared")
+    if isinstance(shared, dict):
+        people = shared.get("users")
+        if isinstance(people, list) and people and isinstance(people[0], dict):
+            picked = people[0].get("user_id")
+        elif isinstance(shared.get("user_ids"), list) and shared["user_ids"]:
+            picked = shared["user_ids"][0]
+    one = message.get("user_shared")
+    if picked is None and isinstance(one, dict):
+        picked = one.get("user_id")
+    if not has_profile(u) or "_np" in u or u.get("step") in SIGNUP_STEPS:
+        resume_signup(chat_id, u, from_user)
+        return
+    if u.get("step") != "swap_who" or not SWAP_ENABLED or not _swap_ready(u.get("_swap") or {}):
+        # The key of a question that is over: take it away, say so.
+        u.pop("_rk", None)
+        send_message(chat_id, T_dyn(_STALE_BUTTON), remove_kb())
+        if u.get("step") in (None, "", "entry"):
+            _back_to_menu(chat_id, u)
+        return
+    if not _is_chat_id(picked):
+        _who_again(chat_id, u, T("Tap <b>👥 Choose from my contacts</b> at the bottom of the screen, or type their phone number."))
+        return
+    _who_picked(chat_id, u, picked)
+
+
+def _who_recap(chat_id, t: dict) -> None:
+    """The two shifts once more, as the message that takes the keyboard key away."""
+    send_message(chat_id, T("🔴 You give up: {shift}", shift=_shift_text(t["give_day"], t["give_part"])) + "\n"
+                 + T("🟢 You take: {shift}", shift=_shift_text(t["want_day"], t["want_part"])))
+
+
+def _who_picked(chat_id, u, b_chat, phone_key: str = "") -> None:
+    """The volunteer said who they swap with (b_chat: that person's Telegram
+    id = their private chat with the bot, None when only a phone number
+    nobody signed up with is known)."""
+    sw = u["_swap"]
+    code = sw.get("code")
+    t = (u.get("trades") or {}).get(code) if code else None
+    if code and (t is None or not _trade_open(t)):
+        # (the swap this was about was answered, cancelled or ran out meanwhile)
+        reset_answers(u)
+        send_message(chat_id, T("That swap was already answered or cancelled."))
+        ask_entry_choice(chat_id)
+        return
+    if b_chat == chat_id:
+        ask_swap_who(chat_id, u, T("That's you. Choose the other volunteer."))
+        return
+    b = users.get(b_chat) if b_chat is not None else None
+    known = b is not None and has_profile(b)
+    if known and b.get("side") != u.get("side") and b.get("side") in SIDE_NAMES and u.get("side") in SIDE_NAMES:
+        ask_swap_who(chat_id, u, T_dyn(_OTHER_SIDE, theirs=T_dyn(SIDE_SHORT[b["side"]]), yours=T_dyn(SIDE_SHORT[u["side"]])))
+        return
+    if known and t is not None and b_chat in (t.get("no") or []):
+        ask_swap_who(chat_id, u, T("{name} already said No to this swap.", name=_esc(b.get("first_name") or "")))
+        return
+    if t is None:
+        if not _trade_precheck(chat_id, u, sw, skip=code):
+            return
+        code = _trade_create(chat_id, u, sw)
+        t = u["trades"][code]
+    with _req_lock:
+        old = users.get(t.get("to")) if _is_chat_id(t.get("to")) else None
+        asked_before = old is not None and has_profile(old)  # (the same volunteer again, or somebody else)
+        if not asked_before:
+            t.pop("to", None)
+            t.pop("to_phone", None)
+            if b_chat is not None:
+                t["to"] = b_chat
+            elif phone_key:
+                t["to_phone"] = phone_key
+            t["to_at"] = _utcnow().isoformat(timespec="seconds")
+            t.pop("reminded", None)
+            t.pop("late", None)
+    if asked_before:
+        reset_answers(u)
+        _swap_dup_screen(chat_id, (f"trade:cancel:{code}", _shift_text(t["give_day"], t["give_part"]),
+                                   _esc(old.get("first_name") or "")))
+        return
+    reset_answers(u)
+    _who_recap(chat_id, t)
+    if not known:
+        with _req_lock:
+            t["link"] = True
+        rows, _how = _link_rows(u, code, t)
+        send_message(chat_id, T("They haven't used this bot yet. Send them this link. They tap it, then tap <b>START</b> "
+                                "at the bottom, and sign up; then they will see your question."), {"inline_keyboard": rows})
+        return
+    _ask_send(chat_id, u, code, t)
+
+
+def _ask_spec(a: dict, code: str, t: dict) -> tuple:
+    """The Yes / No question for the asked volunteer, as data (worded in THEIR
+    language when it goes out): the same screen the link opens."""
+    first = _L_esc(a.get("first_name")) if a.get("first_name") else _L(N("They"))
+    spec = _L(_OFFER_TEXT, name=_esc(_full_name(a)), first=first,
+              give=_L_shift(t["want_day"], t["want_part"]), take=_L_shift(t["give_day"], t["give_part"]))
+    return spec, [[[_L(_YES_BTN), f"trade:yes:{code}"], [_L(_NO_BTN), f"trade:no:{code}"]]]
+
+
+def _ask_drop_queued(code: str) -> None:
+    """A question that still waits in the queue is not sent any more."""
+    with _req_lock:
+        _group_pending[:] = [i for i in _group_pending if i.get("ask") != code]
+        _group_outbox[:] = [i for i in _group_outbox if not (len(i) > 3 and isinstance(i[3], dict) and i[3].get("ask") == code)]
+
+
+def _ask_deliver(a: dict, code: str, t: dict, lead=None) -> bool:
+    """Send the question to the volunteer in t["to"] (kept and retried when
+    Telegram is down). False: Telegram refuses for good, or they have blocked
+    the bot -- nothing is left in the queue."""
+    b_chat = t["to"]
+    spec, rows = _ask_spec(a, code, t)
+    if lead is not None:
+        spec = [lead, "\n\n", spec]
+    with _req_lock:
+        t["asks"] = n = int(t.get("asks") or 0) + 1
+        blocked = any(i.get("chat") == b_chat and i.get("blocked") for i in _group_pending)
+    key = f"ask:{code}:{n}"
+    if blocked:
+        return False
+    if _tell(b_chat, spec, rows, key=key, ask=code, **({"quiet": True} if lead is not None else {})):
+        t["got"] = key  # it is in their chat
+        return True
+    with _req_lock:
+        item = next((i for i in _group_pending if i.get("idem") == key), None)
+        if t.get("got") == key or (item is not None and not item.get("blocked")):
+            return True  # it went out behind older messages for them / Telegram is down: it waits in the queue
+    _ask_drop_queued(code)
+    return False
+
+
+def _ask_send(chat_id, u, code: str, t: dict) -> None:
+    """Deliver the question and tell the volunteer who asked what happened."""
+    b = users.get(t.get("to")) or {}
+    name = _esc(b.get("first_name") or T("the other volunteer"))
+    if _ask_deliver(u, code, t):
+        send_message(chat_id, T("✅ Sent to <b>{name}</b>. I'll message you here when they answer. "
+                                "<b>Nothing changes until then.</b>", name=name),
+                     kb([[(T_dyn(SWAP_CANCEL), f"swstop:trade:cancel:{code}")], [_trade_menu()]]))
+        return
+    with _req_lock:
+        t.pop("to", None)
+        t.pop("to_at", None)
+        t["link"] = True
+    rows, _how = _link_rows(u, code, t)
+    send_message(chat_id, T("⚠️ I couldn't reach <b>{name}</b> on Telegram. <b>Nothing was sent.</b> "
+                            "Send them this link instead. They tap it, then tap <b>START</b> at the bottom.", name=name),
+                 {"inline_keyboard": rows})
+
+
+def _ask_live(item: dict) -> bool:
+    """A queued question is still worth sending: the swap is open and still
+    addressed to this volunteer."""
+    found = _find_trade(str(item.get("ask") or ""))
+    return bool(found and _trade_open(found[2]) and found[2].get("to") == item.get("chat")
+                and item.get("chat") not in (found[2].get("no") or []))
+
+
+def _open_questions(chat_id) -> list:
+    """(asker's chat, asker, code, record) of the swap questions delivered to
+    this volunteer that still wait for their Yes / No, oldest first."""
+    out = []
+    with _req_lock:
+        for a_chat, a in list(users.items()):
+            if a_chat == chat_id:
+                continue
+            for code, t in (a.get("trades") or {}).items():
+                if (isinstance(t, dict) and t.get("to") == chat_id and _trade_open(t)
+                        and chat_id not in (t.get("no") or []) and has_profile(a)):
+                    out.append((a_chat, a, code, t))
+    out.sort(key=lambda x: str(x[3].get("to_at") or x[3].get("created") or ""))
+    return out
+
+
+def _question_menu(chat_id, u: dict) -> tuple:
+    """(lines, button rows) at the top of the menu and of My absences while
+    another volunteer's question waits for this volunteer's answer."""
+    qs = _open_questions(chat_id) if SWAP_ENABLED and has_profile(u) else []
+    lines, rows = [], []
+    for _a_chat, a, code, _t in qs[:2]:
+        lines.append(T("🟡 <b>{name}</b> asks to swap shifts with you.", name=_esc(_full_name(a))))
+        rows.append([(T_dyn(_ANSWER_BTN) if len(qs) == 1 else T("👉 Answer {name}", name=str(a.get("first_name") or "")[:16]),
+                      f"trade:show:{code}")])
+    return lines, rows
+
+
+def _claim_questions(chat_id, u: dict) -> "str | None":
+    """Sign-up just finished: questions that were waiting for this phone
+    number (or this Telegram id) are theirs now. Returns the first one's code."""
+    mine = _phone_key(u.get("phone"))
+    now = _utcnow().isoformat(timespec="seconds")
+    with _req_lock:
+        for a_chat, a in list(users.items()):
+            for t in (a.get("trades") or {}).values():
+                if not isinstance(t, dict) or a_chat == chat_id or t.get("status") != "open":
+                    continue
+                if t.get("to_phone") and t.get("to_phone") == mine and len(mine) >= 10 and not _is_chat_id(t.get("to")):
+                    t["to"] = chat_id
+                    t.pop("to_phone", None)
+                    t["to_at"] = now
+                elif t.get("to") == chat_id:
+                    t["to_at"] = now  # the reminder's three hours start when they can see it
+    qs = _open_questions(chat_id)
+    return qs[0][2] if qs else None
+
+
+def _trade_closed(a_chat, a, code: str, t: dict) -> None:
+    """The asker cancelled (or replaced) a question the bot had delivered:
+    the asked volunteer is told, and its line leaves their menu."""
+    b_chat = t.get("to")
+    _ask_drop_queued(code)
+    b = users.get(b_chat) if _is_chat_id(b_chat) else None
+    if b is None or not has_profile(b) or b_chat in (t.get("no") or []) or not (t.get("got") or t.get("shown")):
+        return  # (nobody the bot asked, or the question never reached them: nothing to take back)
+    if b.get("step") == "trade_answer" and b.get("_trade") == code:
+        reset_answers(b)
+    _tell(b_chat, _L(N("{name} cancelled their question about swapping shifts. Nothing has changed for you."),
+                     name=_esc(_full_name(a))), _L_MENU_ROW, key=f"askcx:{code}")
+
+
+def _answer_typed(chat_id, u, code, text) -> bool:
+    """A typed Yes / No as the FIRST thing a volunteer does after the bot
+    delivered another volunteer's question (it is the newest message in
+    their chat): that is their answer. Anything else: not handled here."""
+    if not SWAP_ENABLED or not has_profile(u) or needs_last_name(u) or "_np" in u or u.get("step") not in (None, "", "entry"):
+        return False
+    word = re.sub("[\U0001F3FB-\U0001F3FF\uFE0F]", "", text.strip().lower()).strip(".! ")
+    yes = word in _YES_WORDS or i18n.yes_no(text) == "yes"
+    no = word in _NO_WORDS or i18n.yes_no(text) == "no"
+    found = _find_trade(code) if isinstance(code, str) else None
+    if not (yes or no) or not found or found[2].get("to") != chat_id or not _trade_open(found[2]):
+        return False
+    handle_swap_callback(chat_id, u, "trade", f"{'yes' if yes else 'no'}:{code}")
+    return True
+
+
+def trade_tick() -> bool:
+    """Once a minute (coord_tick): ONE reminder to a volunteer who has not
+    answered a delivered question after 3 hours, and ONE notice to the asker
+    after 24 hours. Never at night. True when something changed."""
+    if _quiet_hours():
+        return False
+    now, remind, late = _utcnow(), [], []
+    with _req_lock:
+        for a_chat, a in list(users.items()):
+            for code, t in (a.get("trades") or {}).items():
+                b = users.get(t.get("to")) if isinstance(t, dict) and _is_chat_id(t.get("to")) else None
+                asked = _when(t.get("to_at")) if b is not None else None
+                if (asked is None or not has_profile(b) or not has_profile(a) or not _trade_open(t)
+                        or t["to"] in (t.get("no") or []) or not (t.get("asks") or t.get("shown"))):
+                    continue
+                if now - asked >= ASK_REMIND_AFTER and not t.get("reminded") and (t.get("got") or t.get("shown")):
+                    t["reminded"] = True
+                    remind.append((a, code, t))
+                if now - asked >= ASK_LATE_AFTER and not t.get("late"):
+                    t["late"] = True
+                    late.append((a_chat, code, t, _esc(b.get("first_name") or "")))
+    for a, code, t in remind:
+        if not any(x[1] == code for x in late):
+            _ask_deliver(a, code, t, lead=_L(N("⏰ <b>{name}</b> is still waiting for your answer."), name=_esc(_full_name(a))))
+    for a_chat, code, t, name in late:
+        _tell(a_chat, _L(N("🟡 <b>{name}</b> has not answered your swap question yet."), name=name),
+              [[[_L(N("🔁 Ask again")), f"trade:reask:{code}"]], [[_L(SWAP_CANCEL), f"swstop:trade:cancel:{code}"]],
+               [[_L(_TRADE_MENU[0]), _TRADE_MENU[1]]]], key=f"asklate:{code}:{t.get('asks')}", quiet=True)
+    return bool(remind or late)
+
+
 def _share_text(u: dict, sw: dict) -> str:
     """The message the volunteer forwards to the one they swap with. Nobody
     knows which language THAT person reads, so (with Gujarati switched on) it
@@ -6574,7 +7934,8 @@ def _share_text(u: dict, sw: dict) -> str:
         return T("Jai Swaminarayan. {name} asks: can you swap shifts? "
                  "You take my {give}. I take your {want}. "
                  "Tap the link and answer Yes or No.", name=_full_name(u),
-                 give=_shift_text(sw["give_day"], sw["give_part"]), want=_shift_text(sw["want_day"], sw["want_part"]))
+                 give=_shift_text(sw["give_day"], sw["give_part"]), want=_shift_text(sw["want_day"], sw["want_part"])
+                 ) + "\n" + T("Tap the link, then tap START at the bottom of the chat.")
     with use_lang("en"):
         text = one()
     if GUJARATI_ENABLED:
@@ -6614,13 +7975,14 @@ def show_trade_offer(chat_id, u, code):
             first_time = chat_id not in told and t.get("status") == "open" and _dates_ok(t.get("give_day"), t.get("want_day"))
             if first_time:
                 told.append(chat_id)
+            if t.get("to") == chat_id:
+                t.pop("to", None)  # (asked before they signed up: the question leaves their menu)
         if first_time:
-            with use_lang(lang_for(a_chat)):
-                send_message(a_chat, T("❌ {name} opened your swap, but {name} is on the {theirs} schedule. A shift can only be "
-                                       "swapped with a volunteer on your own side ({yours}).\nYour shift {shift} is unchanged.",
-                                       name=_esc(_full_name(u)), theirs=T_dyn(SIDE_SHORT[u["side"]]),
-                                       yours=T_dyn(SIDE_SHORT[a["side"]]), shift=_shift_text(t["give_day"], t["give_part"])),
-                             kb([[(T("🔁 Ask someone else"), f"trade:again:{code}")], [_trade_menu()]]))
+            _tell(a_chat, _L(N("❌ {name} opened your swap, but {name} is on the {theirs} schedule. A shift can only be "
+                               "swapped with a volunteer on your own side ({yours}).\nYour shift {shift} is unchanged."),
+                             name=_esc(_full_name(u)), theirs=_L(SIDE_SHORT[u["side"]]),
+                             yours=_L(SIDE_SHORT[a["side"]]), shift=_L_shift(t["give_day"], t["give_part"])),
+                  _again_rows(code), key=f"cross:{code}:{chat_id}")
         return
     closed = _trade_closed_text(chat_id, found)
     if closed:
@@ -6636,14 +7998,14 @@ def show_trade_offer(chat_id, u, code):
     first = html.escape(a.get("first_name") or T("They"), quote=False)
     u["step"] = "trade_answer"
     u["_trade"] = code
+    t["opened"] = True  # r5 vol: somebody opened the link (form_tick: "nobody has opened your swap question" is not sent)
+    if t.get("to") == chat_id:
+        t["shown"] = True
     send_message(
         chat_id,
-        T("<b>{name} asks: can you swap shifts?</b>\n\n"
-          "🔴 You give up: <b>{give}</b> ({first} takes it)\n"
-          "🟢 You take: <b>{take}</b> ({first}'s shift)\n\n"
-          "Is that OK?", name=who, first=first,
-          give=_shift_text(t['want_day'], t['want_part']), take=_shift_text(t['give_day'], t['give_part'])),
-        kb([[(T("✅ Yes"), f"trade:yes:{code}"), (T("❌ No"), f"trade:no:{code}")]]),
+        T_dyn(_OFFER_TEXT, name=who, first=first,
+              give=_shift_text(t['want_day'], t['want_part']), take=_shift_text(t['give_day'], t['give_part'])),
+        kb([[(T_dyn(_YES_BTN), f"trade:yes:{code}"), (T_dyn(_NO_BTN), f"trade:no:{code}")]]),
     )
 
 
@@ -6690,10 +8052,8 @@ def _trade_withdraw(chat_id, u, found, code) -> None:
     if u.get("step") == "trade_answer" and u.get("_trade") == code:
         reset_answers(u)
     send_message(chat_id, T("❌ Swap cancelled. Your shift {shift} is unchanged.", shift=b_shift), menu)
-    with use_lang(lang_for(a_chat)):
-        send_message(a_chat, T("❌ {name} cancelled the swap. Your shift {shift} is unchanged.", name=_esc(_full_name(u)),
-                               shift=_shift_text(t["give_day"], t["give_part"])),
-                     kb([[(T("🔁 Ask someone else"), f"trade:again:{code}")], [_trade_menu()]]))
+    _tell(a_chat, _L(N("❌ {name} cancelled the swap. Your shift {shift} is unchanged."), name=_esc(_full_name(u)),
+                     shift=_L_shift(t["give_day"], t["give_part"])), _again_rows(code), key=f"trout:{code}:{chat_id}")
     _reshow_offer(chat_id, u, code)
 
 
@@ -6705,7 +8065,7 @@ def _trade_yes(chat_id, u, found, code) -> None:
         a_shift = _shift_text(t["give_day"], t["give_part"])
         b_shift = _shift_text(t["want_day"], t["want_part"])
     first = _esc(a.get("first_name") or T("They"))
-    if (_swap_conflict(a_chat, a, t["give_day"], t["give_part"], links=False)
+    if (_swap_conflict(a_chat, a, t["give_day"], t["give_part"], links=False, skip=code)
             or _approved_hit(a, t["give_day"], t["give_part"]) is not None):
         with _req_lock:
             t["status"] = "cancelled"
@@ -6733,6 +8093,20 @@ def _trade_yes(chat_id, u, found, code) -> None:
         partner=(chat_id, u, t["want_day"], t["want_part"],
                  f"{a_shift} (swap with {_full_name(a)})", _trade_reason(u, a, a_shift)),
         trade=code)
+    if rec is not None and rec.get("held"):
+        # r5 group: the group refuses the bot. The swap is kept and posted when it can be; both are told the truth.
+        with _req_lock:
+            t["aid"] = aid
+        if not _busy_elsewhere(u, code):
+            reset_answers(u)
+        send_message(chat_id, T("⚠️ I can't reach the coordinators right now. Your swap is <b>NOT sent</b>.") + "\n"
+                     + T("Please contact a coordinator directly. I will keep trying, and I will message you here when it is sent."),
+                     kb([[(T_dyn(SWAP_CANCEL), f"swstop:trade:out:{code}")], [_menu_btn()]]))
+        _tell(a_chat, [_L(N("⚠️ {name} said Yes to your swap, but I can't reach the coordinators right now. "
+                            "The swap is <b>NOT sent</b>."), name=b_name), "\n",
+                       _L(N("Please contact a coordinator directly. I will keep trying, and I will message you here when it is sent."))],
+              [[[_L(SWAP_CANCEL), f"swstop:swdrop:{aid}"]]] + _L_MENU_ROW, key=f"held:{aid}:a")
+        return
     if rec is None:
         # Coordinators unreachable: the offer stays open so Yes works again.
         with _req_lock:
@@ -6746,10 +8120,9 @@ def _trade_yes(chat_id, u, found, code) -> None:
                                 "Please tap Yes again in a few minutes."),
                      kb([[(T("✅ Yes"), f"trade:yes:{code}"), (T("❌ No"), f"trade:no:{code}")]]))
         if tell_asker:
-            with use_lang(lang_for(a_chat)):
-                send_message(a_chat, T("⚠️ {name} said Yes to your swap, but I couldn't reach the coordinators. "
-                                       "<b>Nothing was sent.</b> They will tap Yes again in a few minutes.", name=b_name),
-                             kb([[_trade_menu()]]))
+            _tell(a_chat, _L(N("⚠️ {name} said Yes to your swap, but I couldn't reach the coordinators. "
+                               "<b>Nothing was sent.</b> They will tap Yes again in a few minutes."), name=b_name),
+                  [[[_L(_TRADE_MENU[0]), _TRADE_MENU[1]]]])
         return
     with _req_lock:
         t["aid"] = aid
@@ -6807,9 +8180,26 @@ def handle_swap_callback(chat_id, u, kind, value, message_id=None):
             _say_then_menu(chat_id, u, T_dyn(NOTE_PASSED))
             return
         if value == "person":
-            start_trade_offer(chat_id, u)
+            if _trade_precheck(chat_id, u, sw):
+                ask_swap_who(chat_id, u)
         else:
             _swap_solo(chat_id, u)
+        return
+    if kind == "swwho":
+        if step != "swap_who" or not _swap_ready(sw) or value not in ("link", "cancel"):
+            _swap_stale(chat_id, u)
+            return
+        if value == "link":
+            code = sw.get("code")
+            if code and not _trade_open((u.get("trades") or {}).get(code) or {}):
+                _say_then_menu(chat_id, u, T("That swap was already answered or cancelled."))
+                return
+            start_trade_offer(chat_id, u, code=code)
+            return
+        reset_answers(u)
+        send_message(chat_id, T("❌ Swap cancelled. Your shift {shift} is unchanged.",
+                                shift=_shift_text(sw['give_day'], sw['give_part'])))
+        ask_entry_choice(chat_id)
         return
     if kind == "swto":
         # A button from the older swap screens.
@@ -6827,6 +8217,38 @@ def handle_swap_callback(chat_id, u, kind, value, message_id=None):
         return
     found = _find_trade(code)
     menu = kb([[_trade_menu()]])
+    if sub == "show":
+        # 👉 Answer (menu, My absences): the Yes / No question of the volunteer who asked.
+        if _busy_elsewhere(u) and not any(q[2] == code for q in _open_questions(chat_id)):
+            _say_then_menu(chat_id, u, T_dyn(_STALE_BUTTON))  # an old button, nothing to answer: their work is kept
+            return
+        reset_answers(u)
+        show_trade_offer(chat_id, u, code)
+        return
+    if sub in ("pick", "reask"):
+        # The volunteer who asked: choose the other volunteer here / send the question once more.
+        if not found or found[0] != chat_id:
+            _say_then_menu(chat_id, u, T_dyn(_STALE_BUTTON))
+            return
+        t = found[2]
+        if not _trade_open(t):
+            send_message(chat_id, T("That swap was already answered or cancelled."), kb([[_menu_btn()]]))
+            return
+        b = users.get(t.get("to")) if _is_chat_id(t.get("to")) else None
+        if sub == "pick":
+            reset_answers(u)
+            u["_swap"] = dict({k: t[k] for k in ("give_day", "give_part", "want_day", "want_part")}, code=code)
+            ask_swap_who(chat_id, u)
+            return
+        if b is None or not has_profile(b):
+            _say_then_menu(chat_id, u, T_dyn(_STALE_BUTTON))
+            return
+        with _req_lock:
+            t["to_at"] = _utcnow().isoformat(timespec="seconds")
+            t["reminded"] = True  # (asking again is the reminder)
+            t.pop("late", None)
+        _ask_send(chat_id, u, code, t)
+        return
     if sub in ("cancel", "again"):
         # The volunteer who asked: take the link back / make a new one.
         if not found or found[0] != chat_id:
@@ -6837,7 +8259,12 @@ def handle_swap_callback(chat_id, u, kind, value, message_id=None):
             if not _dates_ok(t.get("give_day"), t.get("want_day")):
                 _say_then_menu(chat_id, u, T_dyn(NOTE_PASSED))
                 return
-            start_trade_offer(chat_id, u, shifts=t)
+            again = {k: t[k] for k in ("give_day", "give_part", "want_day", "want_part")}
+            if not _trade_precheck(chat_id, u, again, fresh=False, skip=code):
+                return
+            reset_answers(u)
+            u["_swap"] = again
+            ask_swap_who(chat_id, u)
             return
         if t.get("status") == "agreed" and t.get("aid"):
             withdraw_swap(chat_id, u, t["aid"])
@@ -6849,6 +8276,9 @@ def handle_swap_callback(chat_id, u, kind, value, message_id=None):
         if not was_open:
             send_message(chat_id, T("That swap was already answered or cancelled."), kb([[_menu_btn()]]))
             return
+        _trade_closed(chat_id, u, code, t)
+        if u.get("step") == "swap_who":
+            reset_answers(u)  # ("Didn't get it? Choose them" was open for this swap, or for a newer one)
         send_message(chat_id, T("❌ Swap cancelled. Your shift {shift} is unchanged.",
                                 shift=_shift_text(t['give_day'], t['give_part'])),
                      kb([[_menu_btn()]]))
@@ -6886,15 +8316,16 @@ def handle_swap_callback(chat_id, u, kind, value, message_id=None):
             first_no = chat_id not in said
             if first_no:
                 said.append(chat_id)
+            if t.get("to") == chat_id:
+                t["status"] = "said_no"  # asked directly: this was the one person, the question is over
+        _ask_drop_queued(code)
         if not _busy_elsewhere(u, code):
             reset_answers(u)
         send_message(chat_id, T("OK, no swap. Nothing was changed."), menu)
         if first_no:
-            with use_lang(lang_for(a_chat)):
-                send_message(a_chat, T("❌ {name} can't swap for {shift}. Your shift is unchanged.",
-                                       name=html.escape(_full_name(u), quote=False),
-                                       shift=_shift_text(t['give_day'], t['give_part'])),
-                             kb([[(T("🔁 Ask someone else"), f"trade:again:{code}")], [_trade_menu()]]))
+            _tell(a_chat, _L(N("❌ {name} can't swap for {shift}. Your shift is unchanged."),
+                             name=html.escape(_full_name(u), quote=False), shift=_L_shift(t['give_day'], t['give_part'])),
+                  _again_rows(code), key=f"trno:{code}:{chat_id}")
         return
     _trade_yes(chat_id, u, found, code)
 
@@ -6956,7 +8387,7 @@ def swap_undo(chat_id, u, ref) -> bool:
                 elif (appr.get("partner") or {}).get("chat") == chat_id:
                     appr["partner"]["ref"] = req["ref"]
     send_message(chat_id, T("<b>Undoing your cancel:</b> this puts your swap back.") + " " + T_dyn(_LAST_STEP) + "\n"
-                 + T("🔁 {give} → {take}", give=_req_shift(old), take=_esc(_take_words(old.get("swap_take"), old['swap']))),
+                 + T("🔁 {give} → {take}", give=_req_shift(old), take=_esc(_take_words(old.get("swap_take"), old['swap'], old))),
                  _form_markup(url))
     return True
 
@@ -7028,7 +8459,7 @@ except ValueError:
 COORD_TICK_SECONDS = 60
 TODO_LIST_MAX = 40
 _PART_PLAIN = {"am": N("Morning"), "pm": N("Afternoon"), "full": N("Whole day")}
-_TODO_WORDS = ("/todo", "/pending", "todo", "to do", "pending", "open")
+_TODO_WORDS = ("/todo", "/pending", "todo", "to do")  # (r5 group: not "open" / "pending": people write those in conversation)
 _NO_BUTTONS = {"inline_keyboard": []}
 
 
@@ -7088,6 +8519,8 @@ def _swap_people(a_chat, rec: dict) -> list:
     a = users.get(a_chat) or {}
     partner = rec.get("partner")
     take = (partner["day"], partner["part"]) if partner else (rec.get("want_day"), rec.get("want_part"))
+    if not partner and not (take[0] and take[1]) and rec.get("instead"):
+        take = _old_take(rec.get("instead"), _parse_mdy(rec.get("give_day")))  # a record of an earlier build: only the words
     out = [{"key": "a", "chat": a_chat, "name": rec.get("name") or _full_name(a), "side": rec.get("side") or a.get("side"),
             "day": rec.get("give_day"), "part": rec.get("give_part"), "take": take, "instead": rec.get("instead", "")}]
     if partner:
@@ -7100,7 +8533,7 @@ def _swap_people(a_chat, rec: dict) -> list:
 
 def _take_text(person: dict) -> str:
     day, part = person["take"]
-    return _shift_text(day, part) if day and part else str(person.get("instead") or "")
+    return _shift_text(day, part) if day and part else _old_words(person.get("instead") or "")
 
 
 def _part_plain(part) -> str:
@@ -7114,7 +8547,7 @@ def _short_shift(day, part) -> str:
 def _short_swap(give, take, instead="") -> str:
     """'Wed, Dec 30 Morning → Afternoon' / 'Wed, Dec 30 Morning → Sat, Jan 2 Afternoon'."""
     if not (take and take[0] and take[1]):
-        return T("{give} → {take}", give=_short_shift(*give), take=instead)
+        return T("{give} → {take}", give=_short_shift(*give), take=_old_words(instead, _parse_mdy(give[0])))
     if take[0] == give[0]:
         return T("{give} → {take}", give=_short_shift(*give), take=_part_plain(take[1]))
     return T("{give} → {take}", give=_short_shift(*give), take=_short_shift(*take))
@@ -7189,31 +8622,41 @@ def _post_render(a_chat, aid, rec: dict):
         who = _esc(rec.get("withdrawn_by") or rec.get("cancelled_by") or "") if len(people) > 1 else ""
         return f"❌ <b>CANCELLED by {who or 'the volunteer'}</b> · {tail}", _NO_BUTTONS
     if status == "expired":
-        why = "approved, but the form was never sent" if rec.get("by") else "nobody answered in time"
+        why = "approved, but no form was received" if rec.get("by") else "nobody answered in time"
         return f"❌ <b>EXPIRED</b> · {why} · {tail}", _NO_BUTTONS
     return f"❌ <b>CLOSED</b> · {tail}", _NO_BUTTONS
 
 
-def _refresh_post(a_chat, aid, rec: dict, also=None) -> None:
+def _refresh_post(a_chat, aid, rec: dict, also=None, queued: bool = False):
     """Edit the swap's post(s) to what its state says now. also = (group,
-    message id) of the post that was tapped, in case it is not on record."""
+    message id) of the post that was tapped, in case it is not on record.
+    r5 group: an edit Telegram had no time for (429, 5xx, no answer) is made
+    again later from the queue, so a post never keeps saying NEEDS YOUR
+    ANSWER after it was answered. Returns that refusal (None: nothing to redo)."""
     with _req_lock:
         text, markup = _post_render(a_chat, aid, rec)
         targets = [tuple(p) for p in _posts(rec)]
     if also and also[1] and tuple(also) not in targets:
         targets.append(tuple(also))
+    failed = None
     for group, msg_id in targets:
         if group and msg_id:
-            call("editMessageText", {"chat_id": group, "message_id": msg_id, "parse_mode": "HTML",
-                                     "text": _tag(text), "reply_markup": markup})
+            result = _gcall("editMessageText", {"chat_id": group, "message_id": msg_id, "parse_mode": "HTML",
+                                                "text": _tag(text), "reply_markup": markup})
+            if _edit_retry(result):
+                failed = result
+    if failed is not None and not queued:
+        _queue_refresh(aid, failed)
+    return failed
 
 
-def _refresh_by_aid(aid) -> None:
+def _refresh_by_aid(aid, queued: bool = False):
     with _req_lock:
         owner = _appr_index.get(aid)
         rec = ((users.get(owner) or {}).get("approvals") or {}).get(aid or "")
     if rec:
-        _refresh_post(owner, aid, rec)
+        return _refresh_post(owner, aid, rec, queued=queued)
+    return None
 
 
 def _swap_in_use(rec: dict) -> bool:
@@ -7260,7 +8703,7 @@ def _todo_text(a_chat, rec: dict) -> str:
         lines.append(_person_head(p))
         approved = _shift_text(p["day"], p["part"])
         if f is None:
-            lines.append(f"⚠️ Has not sent the form: still on {approved}. Do not add yet.")
+            lines.append(f"⚠️ No form received yet: still on {approved}. Do not add yet.")  # (r5: what the bot knows, not what they did)
             continue
         shift = _esc(f.get("shift") or approved)
         lines += [f"🟢 Add: {_esc(_take_text(p))}", _marked_line(f.get("s"), shift)]
@@ -7362,7 +8805,7 @@ def _swap_took_back(target: dict, status: str, extra: str = "") -> bool:
 @english
 def _slot_done(a_chat, aid, rec: dict, slot: str, from_user: dict, group_chat, message_id) -> str:
     """'Done' tapped under a TO DO. First tap wins."""
-    first = str(from_user.get("first_name") or "").strip() or "a coordinator"
+    first = _by_first(from_user)
     with _req_lock:
         cur = rec.get(slot) or {}
         won = cur.get("state") == "open"
@@ -7378,8 +8821,12 @@ def _slot_done(a_chat, aid, rec: dict, slot: str, from_user: dict, group_chat, m
     if won and message_id and (group_chat, message_id) not in targets:
         targets.append((group_chat, message_id))
     for group, msg_id in targets:
-        call("editMessageText", {"chat_id": group, "message_id": msg_id, "parse_mode": "HTML",
-                                 "text": _tag(text), "reply_markup": markup})
+        result = _gcall("editMessageText", {"chat_id": group, "message_id": msg_id, "parse_mode": "HTML",
+                                            "text": _tag(text), "reply_markup": markup})
+        if _edit_retry(result):  # r5 group: made again from the queue
+            _queue_message(group, "", None, aid=aid, slot=slot, edit=msg_id,
+                           next=(_utcnow() + datetime.timedelta(seconds=(_refusal(result) or {}).get("delay") or RETRY_FIRST_SECONDS)
+                                 ).isoformat(timespec="seconds"))
     if not won:
         return f"Already done by {cur.get('by') or 'a coordinator'}." if state == "done" else "This is no longer needed."
     if slot == "todo":
@@ -7387,7 +8834,7 @@ def _slot_done(a_chat, aid, rec: dict, slot: str, from_user: dict, group_chat, m
             if p["key"] in forms and p["chat"] in users:
                 day, part = p["take"]
                 _queue_say(p["chat"], _L(N("✅ Your new shift is confirmed: <b>{shift}</b>. See you then!"),
-                                         shift=_L_esc(_L_shift(day, part) if day and part else str(p.get("instead") or ""))),
+                                         shift=_L_esc(_L_shift(day, part) if day and part else _L_old(p.get("instead") or ""))),
                            _L_MENU_ROW)
         _flush_group_outbox()
         return "Done. The volunteer was told the new shift is confirmed."
@@ -7430,6 +8877,8 @@ def _undo_tap(a_chat, aid, rec: dict, from_user: dict, group_chat, message_id) -
                 (rec.get("partner") or {}).pop("ref", None)
                 rec["status"] = "pending"
                 rec["since"] = _utcnow().isoformat(timespec="seconds")
+                for key in ("rem_at", "urg_at", "eve_told"):
+                    rec.pop(key, None)  # r5 group (b #14): an edit notifies nobody, so it is reminded like a new one
         if answer:
             rec["at"] = ""  # the button goes away for good
         rec.pop("undo_btn", None)
@@ -7471,6 +8920,10 @@ def swap_stop_ask(chat_id, u, value) -> None:
             r = next((x for x in u.get("requests") or [] if x.get("swap_aid") == rest and x.get("kind") == "absence"), None)
             hit = _swap_appr(r) if r else None
             what = _my_short(hit[0], hit[2], hit[3]) if hit else (_esc(_req_shift(r)) if r else "")
+        elif kind == "who" and u.get("step") == "swap_who" and _swap_ready(u.get("_swap") or {}):
+            sw = u["_swap"]
+            what = _esc(_short_swap((sw["give_day"], sw["give_part"]), (sw["want_day"], sw["want_part"])))
+            value = "swwho:cancel"
         elif kind == "trade" and rest.startswith(("cancel:", "out:")):
             found = _find_trade(rest.partition(":")[2])
             if found and found[2].get("give_day"):
@@ -7506,10 +8959,11 @@ def _open_items(group) -> tuple:
     (needs an answer, add to the schedule, undo on the schedule) as lists of
     (time, message id, one-line text, approval record)."""
     wait, add, undo = [], [], []
+    group = _gid(group)
     with _req_lock:
         for a_chat, a in list(users.items()):
             for aid, rec in (a.get("approvals") or {}).items():
-                posts = {g: m for g, m in _posts(rec)}
+                posts = {_gid(g): m for g, m in _posts(rec)}
                 if group not in posts:
                     continue
                 tail = _swap_tail(a_chat, rec)
@@ -7519,7 +8973,7 @@ def _open_items(group) -> tuple:
                 for slot, box in (("todo", add), ("undo", undo)):
                     cur = rec.get(slot) or {}
                     if cur.get("state") == "open":
-                        msg = next((m for g, m in cur.get("posts") or [] if g == group), posts[group])
+                        msg = next((m for g, m in cur.get("posts") or [] if _gid(g) == group), posts[group])
                         box.append((cur.get("at") or "", msg, tail, rec))
     return tuple(sorted(box, key=lambda x: x[0]) for box in (wait, add, undo))
 
@@ -7527,21 +8981,34 @@ def _open_items(group) -> tuple:
 @english
 def todo_message(group, kind: str = "todo") -> str:
     """ONE message with everything that still needs a coordinator.
-    kind: 'todo' (asked for), 'reminder' (3 hours without an answer) or
-    'daily' (the morning summary)."""
+    kind: 'todo' (asked for), 'reminder' (3 hours without an answer or
+    without Done), 'urgent' (a swap for today / tomorrow nobody answered),
+    'daily' (the morning summary) or 'private' (the same list, sent to a
+    coordinator's own chat). r5 group: the TO DOs of the group that are not
+    swaps (post_group_todo) are listed too; the Show buttons are todo_markup()."""
+    group = _gid(group)
     wait, add, undo = _open_items(group)
-    if not (wait or add or undo):
+    other = _open_gitems(group)
+    if not (wait or add or undo or other):
         return "✅ Nothing is waiting."
-    if kind == "reminder":
-        n = len(wait)
+    n, m = len(wait), len(add) + len(undo) + len(other)
+    soon = sum(1 for x in wait if _swap_soon(x[3]))
+    if kind == "urgent" and soon:
+        out = [f"⏰ <b>REMINDER · {soon} swap{'s' if soon != 1 else ''} for today or tomorrow still need{'s' if soon == 1 else ''} "
+               "an answer</b>"]
+    elif kind in ("reminder", "urgent") and n:
         out = [f"🔔 <b>REMINDER · {n} swap{'s are' if n != 1 else ' is'} waiting for an answer</b>"]
+    elif kind in ("reminder", "urgent"):
+        out = [f"🔔 <b>REMINDER · {m} TO DO{'s are' if m != 1 else ' is'} waiting for Done</b>"]
     elif kind == "daily":
         out = [f"☀️ <b>DAILY SUMMARY · {_nice(_coord_local(_utcnow()).date())}</b>"]
+    elif kind == "private":
+        out = [f"🔔 <b>FOR YOU AS A COORDINATOR · {n + m} waiting in the coordinators' group</b>"]
     else:
         out = ["📋 <b>WAITING FOR A COORDINATOR</b>"]
     left = TODO_LIST_MAX
     for title, box in (("🟡 <b>Needs an answer", wait), ("📝 <b>Add to the schedule", add),
-                       ("⚠️ <b>Undo on the schedule", undo)):
+                       ("⚠️ <b>Undo on the schedule", undo), ("📝 <b>To do by hand", other)):
         if not box:
             continue
         out.append(f"{title} ({len(box)})</b>")
@@ -7549,19 +9016,40 @@ def todo_message(group, kind: str = "todo") -> str:
         if len(box) > max(left, 0):
             out.append(f"… and {len(box) - max(left, 0)} more")
         left -= len(box)
-    if str(group).startswith("-100"):
+    if kind == "private":
+        out.append("<i>Please open the coordinators' group to answer. Send /todo there to get the buttons.</i>")
+    elif str(group).startswith("-100"):
         out.append("<i>Tap a line to open its post.</i>")
     return "\n".join(out)
 
 
 @english
-def handle_group_text(chat_id, text) -> bool:
-    """Text typed in a group. Only the list of open items is answered, and
-    only in a coordinators' group; everything else is ignored silently."""
-    word = " ".join(str(text or "").split("@")[0].strip().lower().split())
-    if word not in _TODO_WORDS or chat_id not in {g for g in SWAP_APPROVAL_CHATS.values() if g is not None}:
+def handle_group_text(chat_id, text, message=None) -> bool:
+    """Text typed in a group. Only /todo (the list of open items) and /help
+    are answered, and only in a coordinators' group; everything else is
+    ignored silently. r5 group: a command addressed to ANOTHER bot is not
+    ours; and the first plain message the bot is shown proves that it can
+    read plain words in this group (privacy mode off, or the bot is an
+    admin) -- only then does /help mention the plain word."""
+    chat_id = _gid(chat_id)
+    raw = str(text or "").strip()
+    if not raw or chat_id not in _coord_groups():
         return False
-    send_message(chat_id, todo_message(chat_id))
+    head = raw.split()[0]
+    if head.startswith("/"):
+        to = head.partition("@")[2]
+        mine = BOT_USERNAME or _bot_username_cache.get("name") or ""
+        if to and mine and to.lower() != mine.lower():
+            return False  # /todo@AnotherBot
+    else:
+        _plain_seen(chat_id, raw, message)
+    word = " ".join(raw.split("@")[0].strip().lower().split())
+    if word == "/help":
+        send_message(chat_id, _group_help(chat_id))
+        return True
+    if word not in _TODO_WORDS:
+        return False
+    send_message(chat_id, todo_message(chat_id), todo_markup(chat_id))
     return True
 
 
@@ -7572,14 +9060,31 @@ def coord_tick() -> bool:
     one nudge to that volunteer, ONE combined reminder per group for posts
     nobody answered in 3 hours, and ONE daily summary per group. Everything
     it needs is in the saved state, so it carries on after a restart. True
-    when something changed (the caller saves)."""
+    when something changed (the caller saves).
+
+    r5 group: also a TO DO nobody marked Done in 3 hours is reminded; a swap
+    for today / tomorrow that nobody answered gets ONE more reminder (and the
+    owner is alerted); every reminder and summary carries Show buttons, is
+    sent to each SWAP_APPROVERS coordinator privately and mentions them in
+    the group (once a day each); and the volunteers are told the truth in
+    time (_coord_tick_people)."""
     if not SWAP_ENABLED:
         return False
     now, quiet = _utcnow(), _quiet_hours()
     local = _coord_local(now)
     today = local.date().isoformat()
+    stamp = now.isoformat(timespec="seconds")
     summary_at = local.replace(hour=max(SWAP_DAILY_SUMMARY_HOUR, 0) % 24, minute=0, second=0, microsecond=0)
-    changed, refresh, nudges, last_rem, due, groups, summed = False, [], [], {}, {}, set(), {}
+    changed, refresh, nudges, last_rem, due, groups, summed, urgent = False, [], [], {}, {}, set(), {}, {}
+    try:
+        changed = _coord_tick_people(now, quiet, local)  # r5 group: expiry, kept swaps, the truth for the volunteers
+    except Exception:  # noqa: BLE001 -- never in the way of the coordinators' reminders
+        logger.exception("The volunteers' notices of the coordinator check failed")
+
+    def seen(group, mark):
+        if mark is not None and (group not in last_rem or mark > last_rem[group]):
+            last_rem[group] = mark
+
     with _req_lock:
         for a_chat, a in list(users.items()):
             for aid, rec in (a.get("approvals") or {}).items():
@@ -7591,11 +9096,12 @@ def coord_tick() -> bool:
                 first_form = _when(rec.get("forms_at"))
                 if (rec.get("status") == "approved" and rec.get("partner") and len(forms) == 1 and not rec.get("back")
                         and first_form is not None):
-                    if now - first_form >= TRADE_TODO_AFTER and not rec.get("todo"):
+                    near = _swap_near(rec, local)  # (S6) a swap for today / tomorrow cannot wait 24 hours
+                    if now - first_form >= (URGENT_AFTER if near else TRADE_TODO_AFTER) and not rec.get("todo"):
                         _slot_open(a_chat, aid, rec, "todo")
                         refresh.append((a_chat, aid, rec))
                         changed = True
-                    if now - first_form >= NUDGE_AFTER and not rec.get("nudged") and not quiet:
+                    if now - first_form >= (URGENT_AFTER if near else NUDGE_AFTER) and not rec.get("nudged") and not quiet:
                         rec["nudged"] = True
                         changed = True
                         people = _swap_people(a_chat, rec)
@@ -7604,56 +9110,1084 @@ def coord_tick() -> bool:
                         late_user = users.get(late["chat"]) or {}
                         mine = next((r for r in _approved_unsent(late_user) if r.get("swap_aid") == aid), None)
                         if mine is not None:
-                            nudges.append((late["chat"], str(sent["name"]).split(" ")[0], _unsent_url(late_user, mine), aid))
+                            nudges.append((late["chat"], str(sent["name"]).split(" ")[0], _unsent_url(late_user, mine), aid,
+                                           sent["chat"], str(late["name"]).split(" ")[0]))
                 partner = rec.get("partner") or {}
                 asked = _when(rec.get("since") or rec.get("created"))
                 for group, _msg in _posts(rec):
+                    group = _gid(group)
                     groups.add(group)
                     rem = _when(rec.get("rem_at"))
-                    if rem is not None and (group not in last_rem or rem > last_rem[group]):
-                        last_rem[group] = rem
+                    seen(group, rem)
                     if str(rec.get("sum_day") or "") > summed.get(group, ""):
                         summed[group] = rec["sum_day"]
-                    if (rec.get("status") == "pending" and rem is None and asked is not None and now - asked >= REMIND_AFTER
-                            and _dates_ok(*[d for d in (rec.get("give_day"), partner.get("day")) if d])):
+                    live = (rec.get("status") == "pending" and asked is not None
+                            and _dates_ok(*[d for d in (rec.get("give_day"), partner.get("day")) if d]))
+                    if live and rem is None and now - asked >= REMIND_AFTER:
                         due.setdefault(group, []).append(rec)
+                    if live and not rec.get("urg_at") and now - asked >= URGENT_AFTER and _swap_urgent(rec, local):
+                        urgent.setdefault(group, []).append(rec)
+                    for slot in ("todo", "undo"):  # r5 group: a TO DO nobody marked Done is reminded too
+                        cur = rec.get(slot) if isinstance(rec.get(slot), dict) else {}
+                        seen(group, _when(cur.get("rem_at")))
+                        opened = _when(cur.get("at"))
+                        if (cur.get("state") == "open" and not cur.get("rem_at") and opened is not None
+                                and now - opened >= REMIND_AFTER):
+                            due.setdefault(group, []).append(cur)
+        for it in _gitems_open():  # r5 group: the group's TO DOs that are not swaps (post_group_todo)
+            for group in it.get("groups") or []:
+                group = _gid(group)
+                groups.add(group)
+                seen(group, _when(it.get("rem_at")))
+                if str(it.get("sum_day") or "") > summed.get(group, ""):
+                    summed[group] = it["sum_day"]
+                opened = _when(it.get("at"))
+                if not it.get("rem_at") and opened is not None and now - opened >= REMIND_AFTER:
+                    due.setdefault(group, []).append(it)
     for a_chat, aid, rec in refresh:
         _refresh_post(a_chat, aid, rec)
-    for chat, first, url, aid in nudges:
-        with use_lang(lang_for(chat)):
-            send_message(chat, T("{name} has sent their form. Yours is still waiting. 👉", name=_esc(first)),
-                         _form_markup(url, aid))
+    for chat, first, url, aid, sent_chat, late_first in nudges:
+        # (kept and retried if Telegram refuses it; worded for the volunteer it goes to when it goes out)
+        _tell(chat, _L(N("{name} has sent their form. Yours is still waiting. 👉"), name=_esc(first)),
+              {"f": "form", "a": [url, aid]}, key=f"nudge:{aid}:{chat}", quiet=True)
+        if sent_chat in users:
+            # (S6) the one whose form is in believes the swap is done: it is not, until the other form arrives
+            _tell(sent_chat, _L(N("⏳ I have not had {name}'s form yet, so the swap is not complete. I have reminded them. "
+                                  "If it is urgent, please call a coordinator."), name=_esc(late_first)),
+                  _L_MENU_ROW, key=f"half:{aid}:{sent_chat}", quiet=True)
     for group in sorted(groups, key=str):
         if quiet:
             break
-        open_now = [x for box in _open_items(group) for x in box]
+        open_now = [x for box in _open_items(group) for x in box] + _open_gitems(group)
+        said = _when(_cs("said").get(str(group)))
+        kind = None
         if (0 <= SWAP_DAILY_SUMMARY_HOUR <= local.hour and summed.get(group, "") < today
                 and any((_when(x[0]) or now) < summary_at for x in open_now)):
             # The daily summary: once per group per calendar day, also when the bot was down at 8:00.
             # (Nothing was open at 8:00 = no summary that day: a swap posted later is its own notice.)
-            open_now = [x[3] for x in open_now]
-            if _send_get_id(group, todo_message(group, "daily")) is None:
-                continue  # the group could not be reached: tried again on the next check
-            with _req_lock:
-                for rec in open_now:
-                    rec["sum_day"] = today
-                    if rec.get("status") == "pending":
-                        rec.setdefault("rem_at", now.isoformat(timespec="seconds"))  # it was just listed
-            changed = True
+            kind = "daily"
+        elif 0 <= local.hour < SWAP_DAILY_SUMMARY_HOUR:
+            pass  # early morning: the daily summary is about to list everything
+        elif group in due and not (group in last_rem and now - last_rem[group] < REMIND_AFTER):
+            kind = "reminder"  # never more than one reminder per group in 3 hours
+        if kind is None and group in urgent and (said is None or now - said >= URGENT_AFTER):
+            kind = "urgent"  # ...except ONE more for a swap whose shift is today / tomorrow
+        if kind is None:
             continue
-        if 0 <= local.hour < SWAP_DAILY_SUMMARY_HOUR:
-            continue  # early morning: the daily summary is about to list everything
-        if group not in due or (group in last_rem and now - last_rem[group] < REMIND_AFTER):
-            continue  # never more than one reminder per group in 3 hours
-        if _send_get_id(group, todo_message(group, "reminder")) is None:
-            continue
+        mention = _approver_mentions(today)
+        text = todo_message(group, kind) + (f"\n{mention}" if mention else "")
+        if kind == "daily":
+            # (the group cannot be reached: the summary waits in the queue and is tried again with
+            #  back-off, listing what is open THEN; it is never sent twice for one day)
+            _tell(group, {"f": "todo", "a": [group, "daily"] + ([mention] if mention else [])}, {"f": "todo", "a": [group, "daily"]},
+                  key=f"daily:{group}:{today}", text=text, markup=todo_markup(group, "daily"),
+                  replaces=f"daily:{group}:", quiet=True)
+        else:
+            tag = "rem" if kind == "reminder" else "urg"
+            _tell(group, {"f": "todo", "a": [group, kind] + ([mention] if mention else [])}, {"f": "todo", "a": [group, kind]},
+                  key=f"{tag}:{group}:{now.isoformat(timespec='minutes')}", text=text, markup=todo_markup(group, kind),
+                  replaces=f"{tag}:{group}:", quiet=True)
         with _req_lock:
-            for rec in due[group]:
-                rec["rem_at"] = now.isoformat(timespec="seconds")
+            _cs("said")[str(group)] = stamp
+            if kind == "daily":
+                for rec in [x[3] for x in open_now]:
+                    rec["sum_day"] = today
+                    _mark_listed(rec, stamp)  # it was just listed
+            else:
+                for rec in due.get(group, []):
+                    rec["rem_at"] = stamp
+            if kind == "urgent":
+                for rec in urgent.get(group, []):
+                    rec["urg_at"] = stamp
+                    rec.setdefault("rem_at", stamp)
+        if kind == "urgent":
+            _alert_owner("swap-unanswered", f"{len(urgent[group])} swap(s) for today or tomorrow have had no answer from a "
+                                            "coordinator. Please look at the coordinators' group.")
+        _dm_approvers(group, now)
         changed = True
-    if changed or _group_outbox:
+    try:
+        changed = trade_tick() or changed  # swap direct: the reminder to the asked volunteer, the notice to the asker
+    except Exception:  # noqa: BLE001 -- never in the way of the coordinators' reminders
+        logger.exception("Swap question reminders failed")
+    if changed or _group_outbox or (_group_pending and _outbox_due(now)):
         _flush_group_outbox()
     return changed
+
+
+# --------------------------------------------------------------------------
+# Round 5 -- the coordinators' group in the real world (reality audit B).
+#
+# 1. Telegram turns a basic group into a supergroup the first time somebody
+#    touches a setting: the group gets a NEW id and its old messages belong
+#    to a chat that no longer exists. The bot learns of it three ways (the
+#    service message migrate_to_chat_id / migrate_from_chat_id, the 400
+#    answer with parameters.migrate_to_chat_id, a configured id that is
+#    stale after a restart) and handles all three the same way
+#    (_group_moved): old id -> new id is saved, every send resolves through
+#    it (_gcall / _gid), and every open item is posted AGAIN in the new chat
+#    with live buttons, once.
+# 2. A post that was deleted or is 50 posts up is never a dead end: /todo,
+#    the reminder and the daily summary carry one Show button per open item
+#    that sends the item again with live buttons (todo_markup, _show_swap).
+# 3. People mute groups: the reminder and the summary also go to each
+#    SWAP_APPROVERS coordinator privately and mention them in the group.
+# 4. The group's other TO DOs (not swaps): post_group_todo / close_group_todo.
+# What must survive a restart is in _coord, saved in the state file under
+# the reserved key "_coord" (a build without it keeps it aside, untouched).
+# --------------------------------------------------------------------------
+_COORD_KEY = "_coord"
+_coord: dict = {}
+ANON_ADMIN_ID = 1087968824          # "GroupAnonymousBot": what Telegram puts in `from` for an anonymous admin
+URGENT_AFTER = datetime.timedelta(hours=1)        # a swap for today / tomorrow: ONE more reminder after this long
+DONE_TRUTH_AFTER = datetime.timedelta(hours=24)   # nobody tapped Done: the volunteer is told "not confirmed yet"
+DM_RETRY = datetime.timedelta(hours=24)           # a coordinator who has not started the bot: tried again this often
+HELD_RETRY = datetime.timedelta(minutes=10)       # a swap the group refused: posted again this often
+GITEM_KEEP = datetime.timedelta(days=14)          # a finished TO DO of the group is forgotten after this long
+EVE_HOUR, URGENT_NOON = 18, 12                    # local hours: "the evening before", "midday the day before"
+POST_WAIT_MAX = 5                                 # a 429 that asks for at most this many seconds is waited out
+SHOW_MAX = 8                                      # Show buttons under one list (then "More")
+try:
+    SWAP_APPROVAL_THREAD = int(os.environ.get("SWAP_APPROVAL_THREAD", "").strip() or 0) or None  # a topic of a forum group
+except ValueError:
+    SWAP_APPROVAL_THREAD = None
+
+
+def _alert_owner(key, text) -> None:
+    """One plain line for the owner (r5 ops owns alert_owner; without it: the log)."""
+    try:
+        fn = globals().get("alert_owner")
+        if callable(fn):
+            fn(key, text)
+        else:
+            logger.error("OWNER ALERT (%s): %s", key, text)
+    except Exception:  # noqa: BLE001 -- an alert must never be in the way
+        logger.exception("The owner alert failed")
+
+
+def _cs(name: str) -> dict:
+    """One book of the coordinators' saved state (made when first used)."""
+    box = _coord.get(name)
+    if not isinstance(box, dict):
+        box = _coord[name] = {}
+    return box
+
+
+def _coord_adopt(saved) -> None:
+    """load_users: the saved book replaces the one in memory; a group id the
+    environment still has from before an upgrade is brought up to date."""
+    with _req_lock:
+        _coord.clear()
+        if isinstance(saved, dict):
+            _coord.update(saved)
+        for side, gid in list(SWAP_APPROVAL_CHATS.items()):
+            SWAP_APPROVAL_CHATS[side] = _gid(gid)
+
+
+def _gid(chat):
+    """The id a group has NOW (Telegram gave it a new one when it upgraded it)."""
+    moved = _coord.get("moved")
+    if not isinstance(moved, dict) or not moved:
+        return chat
+    for _ in range(5):
+        new = moved.get(str(chat))
+        if isinstance(new, bool) or not isinstance(new, int) or new == chat:
+            break
+        chat = new
+    return chat
+
+
+def _coord_groups() -> set:
+    return {_gid(g) for g in SWAP_APPROVAL_CHATS.values() if g is not None}
+
+
+def _retry_after(result) -> "int | None":
+    """Seconds Telegram asks to wait (429), else None."""
+    if not isinstance(result, dict) or result.get("ok") or result.get("error_code") != 429:
+        return None
+    try:
+        return max(int((result.get("parameters") or {}).get("retry_after") or 0), 1)
+    except (TypeError, ValueError):
+        return 1
+
+
+def _edit_retry(result) -> bool:
+    """An edit that was not made and may be made later: Telegram had no time
+    (429), is in trouble (5xx) or did not answer. A 400 ('message to edit not
+    found', 'message is not modified') is final."""
+    if isinstance(result, dict) and result.get("ok"):
+        return False
+    if not isinstance(result, dict) or not result:
+        return True
+    code = result.get("error_code")
+    return isinstance(code, int) and (code == 429 or code >= 500)
+
+
+def _refused_for_good(result) -> bool:
+    """Telegram's answer to a group post says that trying again in a few
+    minutes cannot help: the bot was removed (403), has no right to write,
+    the chat or the topic is gone (400)."""
+    return isinstance(result, dict) and result.get("error_code") in (400, 401, 403, 404)
+
+
+def _gcall(method: str, payload: dict) -> dict:
+    """call() for anything that may go to a group. A group that Telegram
+    upgraded is addressed by its new id; the 'upgraded' answer is followed
+    once (and remembered: _group_moved); a message id of the old group is
+    never used in the new one; SWAP_APPROVAL_THREAD puts the coordinators'
+    posts into that topic. A private chat: exactly call()."""
+    chat = payload.get("chat_id")
+    if isinstance(chat, bool) or not isinstance(chat, int) or chat >= 0:
+        return call(method, payload) or {}
+    now_id = _gid(chat)
+    if now_id != chat:
+        if "message_id" in payload:
+            return {"ok": False, "error_code": 400, "description": "Bad Request: that message stayed in the old group"}
+        payload = {k: v for k, v in payload.items() if k not in ("reply_to_message_id", "allow_sending_without_reply")}
+        payload["chat_id"] = now_id
+    if method == "sendMessage" and SWAP_APPROVAL_THREAD and "message_thread_id" not in payload and now_id in _coord_groups():
+        payload = dict(payload, message_thread_id=SWAP_APPROVAL_THREAD)
+    result = call(method, payload) or {}
+    to = (result.get("parameters") or {}).get("migrate_to_chat_id") if isinstance(result.get("parameters"), dict) else None
+    if not result.get("ok") and isinstance(to, int) and not isinstance(to, bool) and to != now_id:
+        _group_moved(now_id, to, force=True)
+        if "message_id" in payload:
+            return result
+        payload = {k: v for k, v in payload.items() if k not in ("reply_to_message_id", "allow_sending_without_reply")}
+        payload["chat_id"] = now_id = to
+        result = call(method, payload) or {}
+    if method == "sendMessage":
+        _group_health(now_id, result)
+    return result
+
+
+def _group_health(group, result) -> None:
+    """Remember whether a coordinators' group takes the bot's messages."""
+    if group not in _coord_groups():
+        return
+    if result.get("ok"):
+        if str(group) in (_coord.get("down") or {}):
+            _group_up(group, retry=False)
+    elif _refused_for_good(result):
+        _group_down(group, "Telegram refuses the bot's messages there")
+
+
+def _group_down(group, why: str) -> None:
+    with _req_lock:
+        book = _cs("down")
+        new = str(group) not in book
+        book.setdefault(str(group), {"at": _utcnow().isoformat(timespec="seconds"), "why": why})
+    if new:
+        logger.error("The coordinators' group cannot be reached (%s)", why)
+    _alert_owner("group-unreachable", f"The bot cannot post in the coordinators' group ({why}). Swaps are kept and NOT posted; "
+                                      "volunteers are told to contact a coordinator. Put the bot back into the group (as an "
+                                      "admin) and it posts them by itself.")
+
+
+def _group_up(group, retry: bool = True) -> None:
+    with _req_lock:
+        was = _cs("down").pop(str(group), None)
+        for item in _group_pending:
+            if _gid(item.get("chat")) == group:
+                item.pop("next", None)  # whatever waited for this group is tried now
+        _coord.pop("held_next", None)
+    if was is not None:
+        logger.warning("The coordinators' group can be reached again")
+    if retry:
+        _held_retry(_utcnow())
+        _flush_group_outbox()
+
+
+def _swap_held(rec: dict) -> bool:
+    """A swap the coordinators' group refused: kept, not posted yet."""
+    return bool(rec.get("held")) and isinstance(rec.get("_posting"), dict) and rec.get("status") == "pending"
+
+
+def _held_retry(now) -> bool:
+    """Post the swaps that are kept because the group refused the bot. Tried
+    every 10 minutes, and at once when Telegram says the bot is back."""
+    with _req_lock:
+        held = [rec for a in users.values() for rec in (a.get("approvals") or {}).values()
+                if isinstance(rec, dict) and rec.get("held")]
+        for rec in held:
+            if not _swap_held(rec):
+                rec.pop("held", None)
+        held = [rec for rec in held if rec.get("held")]
+        due = _when(_coord.get("held_next"))
+        if not held or (due is not None and now < due):
+            return False
+        _coord["held_next"] = (now + HELD_RETRY).isoformat(timespec="seconds")
+    resume_after_restart()  # posts each one and sends the volunteers their "Swap sent to the coordinators"
+    with _req_lock:
+        for rec in held:
+            if not _swap_held(rec):
+                rec.pop("held", None)
+    return True
+
+
+# ---- 1. the group was upgraded -------------------------------------------------
+def _group_moved(old, new, force: bool = False) -> bool:
+    """Telegram upgraded a coordinators' group: `old` is gone, `new` is the
+    same group. Safe to call any number of times for the same upgrade (the
+    service message arrives in the old AND in the new chat, and a send may
+    learn of it too): everything is moved once. force: Telegram's own answer
+    to a message of ours named the new id."""
+    def is_id(v):
+        return isinstance(v, int) and not isinstance(v, bool)
+
+    if not is_id(old) or not is_id(new) or old == new or old >= 0 or new >= 0 or _gid(new) == old:
+        return False
+    again, first = 0, False
+    with _req_lock:
+        known = force or old in SWAP_APPROVAL_CHATS.values() or old in _coord_groups()
+        swept = []
+        for a in users.values():
+            for r in a.get("requests") or []:
+                if isinstance(r, dict) and r.get("swap_group") == old:
+                    swept.append(("req", None, r))
+            for aid, rec in (a.get("approvals") or {}).items():
+                if not isinstance(rec, dict):
+                    continue
+                slots = [rec.get(k) for k in ("todo", "undo") if isinstance(rec.get(k), dict)]
+                if (rec.get("group") == old or any(p[0] == old for p in _posts(rec))
+                        or any(isinstance(rec.get(k), dict) and rec[k].get("group") == old for k in ("_posting", "_tap"))
+                        or any(isinstance(p, (list, tuple)) and p and p[0] == old for c in slots for p in c.get("posts") or [])):
+                    swept.append(("swap", aid, rec))
+        for ident, it in list(_cs("items").items()):
+            if isinstance(it, dict) and old in (it.get("groups") or []):
+                swept.append(("item", ident, it))
+        queued = [i for i in _group_pending if i.get("chat") == old] + [i for i in _group_outbox if i and i[0] == old]
+        if not (known or swept or queued):
+            return False  # some other group the bot happens to be in
+        moved = _cs("moved")
+        first = moved.get(str(old)) != new
+        moved[str(old)] = new
+        for side, gid in list(SWAP_APPROVAL_CHATS.items()):
+            if gid == old:
+                SWAP_APPROVAL_CHATS[side] = new
+        for name in ("plain", "down", "said"):
+            if str(old) in _cs(name):
+                _cs(name)[str(new)] = _cs(name).pop(str(old))
+        # What waits in the queue for the old group goes to the new one; a reply to / an edit of a
+        # message of the old group cannot be made there (message ids start again).
+        for item in _group_pending:
+            if item.get("chat") == old:
+                item["chat"] = new
+                item.pop("reply_to", None)
+                if item.pop("edit", None):
+                    item["void"] = True
+        for i, entry in enumerate(_group_outbox):
+            if entry and entry[0] == old:
+                extra = dict(entry[3]) if len(entry) > 3 and isinstance(entry[3], dict) else {}
+                extra.pop("reply_to", None)
+                if extra.pop("edit", None):
+                    extra["void"] = True
+                _group_outbox[i] = (new, entry[1] if len(entry) > 1 else "", entry[2] if len(entry) > 2 else None, extra)
+        notes = []
+        for kind, ident, rec in swept:
+            if kind == "req":
+                rec["swap_group"] = new
+            elif kind == "item":
+                rec["groups"] = [new if g == old else g for g in rec.get("groups") or []]
+                had = [p for p in rec.get("posts") or [] if p and p[0] == old]
+                rec["posts"] = [p for p in rec.get("posts") or [] if not (p and p[0] == old)]
+                if rec.get("state") == "open" and had:
+                    notes.append((new, "", None, {"gitem": ident}))
+            else:
+                posts = [list(p) for p in _posts(rec)]
+                for p in posts:
+                    if p[0] == old:
+                        p[0], p[1] = new, None  # the old post is out of reach: nothing is edited there any more
+                rec["posts"] = posts
+                if rec.get("group") == old:
+                    rec["group"], rec["msg"] = new, None
+                for k in ("_posting", "_tap"):
+                    if isinstance(rec.get(k), dict) and rec[k].get("group") == old:
+                        rec[k]["group"] = new
+                        rec[k].pop("msg", None)
+                if rec.get("status") == "pending" and not rec.get("_posting"):
+                    notes.append((new, "", None, {"post": ident}))
+                for slot in ("todo", "undo"):
+                    cur = rec.get(slot)
+                    if not isinstance(cur, dict):
+                        continue
+                    had = [p for p in cur.get("posts") or [] if isinstance(p, (list, tuple)) and p and p[0] == old]
+                    cur["posts"] = [p for p in cur.get("posts") or [] if p not in had]
+                    if had and cur.get("state") == "open":
+                        notes.append((new, "", None, {"aid": ident, "slot": slot}))
+        again = len(notes)
+        if notes:
+            _group_outbox.append((new, "🔄 <b>This group was upgraded by Telegram.</b> Open items are posted again below."))
+            _group_outbox.extend(notes)
+    save_users(sync=True)
+    if first:
+        logger.warning("The coordinators' group was upgraded by Telegram: it has a new id; %d open item(s) are posted again", again)
+        _alert_owner("group-migrated", "Telegram upgraded the coordinators' group to a supergroup, so its id changed. The bot "
+                                       f"follows it by itself, but please set SWAP_APPROVAL_CHAT to {new} in the hosting settings.")
+        register_group_commands([new])
+    _flush_group_outbox()
+    return True
+
+
+def _group_service(chat_id, message: dict) -> bool:
+    """A group's service message about its upgrade (it arrives in the old
+    group, as migrate_to_chat_id, and in the new one, as migrate_from_chat_id)."""
+    to, frm = message.get("migrate_to_chat_id"), message.get("migrate_from_chat_id")
+    if to is not None:
+        _group_moved(chat_id, to)
+        return True
+    if frm is not None:
+        _group_moved(frm, chat_id)
+        return True
+    return False
+
+
+@english
+def _chatid_text(chat_id) -> str:
+    text = f"This group's id: <code>{chat_id}</code>"
+    if not str(chat_id).startswith("-100"):
+        text += ("\n⚠️ This is a basic group. Telegram gives it a NEW id the first time a group setting is changed. "
+                 "The bot follows that by itself; send /chatid again afterwards and put the new id in the settings.")
+    return text
+
+
+def register_group_commands(groups=None) -> None:
+    """/todo and /help in the "/" menu of the coordinators' group(s), so a
+    tap sends /todo@<this bot> (which reaches the bot whatever its privacy
+    setting). Never raises; nothing depends on it."""
+    try:
+        for group in sorted(groups or _coord_groups(), key=str):
+            call("setMyCommands", {"commands": [{"command": "todo", "description": "What is waiting for a coordinator"},
+                                                {"command": "help", "description": "What you can do in this group"}],
+                                   "scope": {"type": "chat", "chat_id": group}})
+    except Exception:  # noqa: BLE001
+        logger.exception("Setting the group's command menu failed")
+
+
+def group_startup() -> None:
+    """Once per start: the group's command menu, and a loud line when a
+    coordinators' group is still a basic group (its id WILL change)."""
+    try:
+        for group in sorted(_coord_groups(), key=str):
+            if not str(group).startswith("-100"):
+                logger.error("The coordinators' group %s is a BASIC group: Telegram will give it a new id the first time a "
+                             "group setting is changed. Upgrade it on purpose and set SWAP_APPROVAL_CHAT (see DEPLOY_NOTES 7).", group)
+                _alert_owner("group-basic", "The coordinators' group is still a basic group. Telegram will change its id the "
+                                            "first time a group setting is changed; the bot follows, but please upgrade it on "
+                                            "purpose (Group > Edit > Chat history for new members > Visible) and send /chatid.")
+        register_group_commands()
+    except Exception:  # noqa: BLE001
+        logger.exception("The group's start-up check failed")
+
+
+def handle_my_chat_member(update: dict) -> None:
+    """Telegram says the bot's own place in a chat changed. Only a
+    coordinators' group matters: removed / may not write -> the owner is
+    alerted and swaps are kept; back -> what was kept is posted."""
+    try:
+        info = update.get("my_chat_member")
+        chat = info.get("chat") if isinstance(info, dict) else None
+        member = info.get("new_chat_member") if isinstance(info, dict) else None
+        if not isinstance(chat, dict) or not isinstance(member, dict):
+            return
+        group = _gid(chat.get("id"))
+        if group not in _coord_groups():
+            return
+        status = member.get("status")
+        if status in ("left", "kicked") or (status == "restricted" and member.get("can_send_messages") is False):
+            _group_down(group, "the bot was removed from it" if status != "restricted" else "the bot may not write there")
+        elif status in ("member", "administrator", "restricted", "creator"):
+            _group_up(group)
+        save_users(sync=False)
+    except Exception:  # noqa: BLE001 -- an update type the rest of the bot never sees: it must not break anything
+        logger.exception("Handling my_chat_member failed")
+
+
+# ---- who tapped ---------------------------------------------------------------
+def _note_name(from_user: dict) -> None:
+    uid = from_user.get("id")
+    if isinstance(uid, int) and not isinstance(uid, bool) and uid != ANON_ADMIN_ID:
+        with _req_lock:
+            book = _cs("names")
+            book[str(uid)] = [str(from_user.get("first_name") or "").strip()[:40], str(from_user.get("last_name") or "").strip()[:40]]
+            while len(book) > 200:
+                book.pop(next(iter(book)))
+
+
+def _by_first(from_user: dict, fallback: str = "a coordinator") -> str:
+    """The name a post shows for the coordinator who tapped: the first name,
+    plus the last initial when another coordinator has the same first name."""
+    first = str(from_user.get("first_name") or "").strip() or fallback
+    last = str(from_user.get("last_name") or "").strip()
+    uid = str(from_user.get("id"))
+    with _req_lock:
+        same = any(k != uid and isinstance(v, list) and v and str(v[0]).lower() == first.lower() for k, v in _cs("names").items())
+    return f"{first} {last[0].upper()}." if same and last else first
+
+
+# ---- 2. open items are always reachable ----------------------------------------
+def _set_post(rec: dict, group, msg_id) -> None:
+    """The swap's post in this group is THIS message now. Caller holds _req_lock."""
+    posts = [list(p) for p in _posts(rec) if _gid(p[0]) != group] + [[group, msg_id]]
+    rec["posts"] = posts
+    rec["group"], rec["msg"] = posts[0]
+
+
+def _deliver_coord(item: dict) -> bool:
+    """A queued (re-)post of an open item, worded when it goes out: a swap's
+    post ({"post": id}) or a TO DO of the group ({"gitem": id}, with "edit"
+    for a change of one already posted). True: out, or no longer needed."""
+    chat = item["chat"] = _gid(item.get("chat"))
+    with _req_lock:
+        if item.get("post"):
+            owner = _appr_index.get(item["post"])
+            rec = ((users.get(owner) or {}).get("approvals") or {}).get(item["post"])
+            if not isinstance(rec, dict) or rec.get("status") != "pending":
+                return True
+            text, markup = _post_render(owner, item["post"], rec)
+        else:
+            rec = _cs("items").get(item["gitem"])
+            if not isinstance(rec, dict):
+                return True
+            if not item.get("edit") and (rec.get("state") != "open" or any(p and p[0] == chat for p in rec.get("posts") or [])):
+                return True
+            text, markup = _gitem_render(item["gitem"], rec)
+    if item.get("edit"):
+        result = _gcall("editMessageText", {"chat_id": chat, "message_id": item["edit"], "parse_mode": "HTML",
+                                            "text": _tag(text), "reply_markup": markup})
+        if _edit_retry(result):
+            _note_refusal(item, result)
+            return False
+        return True
+    result = _gcall("sendMessage", {"chat_id": chat, "text": _tag(text), "parse_mode": "HTML", "reply_markup": markup})
+    chat = item["chat"] = _gid(chat)
+    if not result.get("ok"):
+        _note_refusal(item, result)
+        return False
+    msg_id = (result.get("result") or {}).get("message_id")
+    with _req_lock:
+        if item.get("post"):
+            _set_post(rec, chat, msg_id)
+        else:
+            rec.setdefault("posts", []).append([chat, msg_id])
+    return True
+
+
+def _queue_refresh(aid, result) -> None:
+    """A swap's post could not be edited now: once more, later."""
+    with _req_lock:
+        if (any(i.get("refresh") == aid and i.get("next") for i in _group_pending)
+                or any(len(i) > 3 and isinstance(i[3], dict) and i[3].get("refresh") == aid and i[3].get("next") for i in _group_outbox)):
+            return
+        delay = (_refusal(result) or {}).get("delay") or RETRY_FIRST_SECONDS
+        _group_outbox.append((None, "", None, {"refresh": aid, "next": (_utcnow() + datetime.timedelta(seconds=delay)
+                                                                       ).isoformat(timespec="seconds")}))
+
+
+@english
+def _moved_line(tail: str) -> str:
+    return f"⬇️ Moved to a newer message below · {tail}"
+
+
+@english
+def _resend(group, text, markup, old_msg, tail):
+    """Send an open item as a NEW message with live buttons; the message it
+    replaces (if it still exists) becomes one line. Returns the new id or None."""
+    result = _gcall("sendMessage", {"chat_id": group, "text": _tag(text), "parse_mode": "HTML", "reply_markup": markup})
+    if not result.get("ok"):
+        return None
+    if old_msg and old_msg is not True:
+        try:  # deleted, too old, out of reach: all the same to us
+            _gcall("editMessageText", {"chat_id": group, "message_id": old_msg, "parse_mode": "HTML",
+                                       "text": _tag(_moved_line(tail)), "reply_markup": _NO_BUTTONS})
+        except Exception:  # noqa: BLE001
+            logger.exception("Marking the older post failed; the new one is out")
+    return (result.get("result") or {}).get("message_id") or True
+
+
+@english
+def _show_swap(group, aid) -> str:
+    """'Show' under the list of open items: this swap's open post / TO DO is
+    sent again, as the newest message, with its buttons."""
+    with _req_lock:
+        owner = _appr_index.get(aid)
+        u = users.get(owner) if owner is not None else None
+        rec = (u.get("approvals") or {}).get(aid) if u else None
+        if not isinstance(rec, dict) or group not in {_gid(g) for g in _swap_groups(u, rec)}:
+            return "This swap is closed."
+        parts = (["post"] if rec.get("status") == "pending" else []) + [
+            slot for slot in ("todo", "undo") if (rec.get(slot) or {}).get("state") == "open"]
+        tail = _swap_tail(owner, rec)
+    if not parts:
+        _refresh_post(owner, aid, rec)
+        return "Nothing is waiting for this swap any more."
+    for part in parts:
+        with _req_lock:
+            if part == "post":
+                text, markup = _post_render(owner, aid, rec)
+                old = next((m for g, m in _posts(rec) if _gid(g) == group), None)
+            else:
+                text, markup = _slot_render(owner, aid, rec, part)
+                old = next((m for g, m in (rec[part].get("posts") or []) if _gid(g) == group), None)
+        new_id = _resend(group, text, markup, old, tail)
+        if new_id is None:
+            return "I could not post it. Please try again in a minute."
+        with _req_lock:
+            if part == "post":
+                _set_post(rec, group, new_id)
+            elif isinstance(rec.get(part), dict):
+                rec[part]["posts"] = [p for p in rec[part].get("posts") or [] if _gid(p[0]) != group] + [[group, new_id]]
+    save_users(sync=False)
+    return "Posted again below, with its buttons."
+
+
+def _show_entries(group) -> list:
+    """(button label, callback data) of every open item of this group, in the
+    order todo_message lists them."""
+    group = _gid(group)
+    wait, add, undo = _open_items(group)
+    with _req_lock:
+        ids = {id(rec): aid for a in users.values() for aid, rec in (a.get("approvals") or {}).items()}
+        out = []
+        for mark, box in (("🟡", wait), ("📝", add), ("⚠️", undo)):
+            for _at, _msg, _tail, rec in box:
+                aid = ids.get(id(rec))
+                if aid is not None:
+                    out.append((mark, _show_label(_appr_index.get(aid), rec), f"appr:show:{aid}"))
+        for _at, _msg, _tail, it in _open_gitems(group):
+            title = " ".join(str(it.get("title") or "").split()) or "TO DO"
+            first = _short_line(next((str(x) for x in it.get("lines") or [] if str(x).strip()), ""))
+            out.append(("📝", (title.upper() if title[0].isalnum() else title)[:40] + (f" · {first}" if first else ""),
+                        f"appr:gshow:{it.get('id')}"))
+    done, seen = [], set()
+    for mark, label, data in out:
+        if data in seen:
+            continue  # (a swap with a TO DO and an UNDO open: one button shows both)
+        seen.add(data)
+        done.append((f"{mark} Show · {label}", data))
+    return done
+
+
+@english
+def _show_label(a_chat, rec: dict) -> str:
+    """A Show button's words: who, and the shift given up. Short enough for a
+    phone, and never cut (a date keeps its weekday and its year)."""
+    people = _swap_people(a_chat, rec)
+    return f"{' ↔ '.join(str(p['name']) for p in people)} · {_short_shift(people[0]['day'], people[0]['part'])}"
+
+
+_HALF_DATE_RE = re.compile(r"[\s,·(]*\b(?:(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)[a-z]*,?\s*)?(?:(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)"
+                           r"[a-z]*\.?(?:\s+\d{1,2})?,?)?\s*$")
+
+
+def _short_line(text: str, limit: int = 36) -> str:
+    """The start of a line for a button: whole words, at most `limit`
+    characters, and no date cut in half at the end."""
+    text = " ".join(str(text or "").split())
+    if len(text) <= limit:
+        return text
+    cut = text[:limit + 1].rsplit(" ", 1)[0]
+    cut = _HALF_DATE_RE.sub("", cut).rstrip(" ,·:;(") or text[:limit]
+    return cut + "…"
+
+
+@english
+def todo_markup(group, kind: str = "todo", start: int = 0):
+    """The buttons under a list of open items: one Show button per item (at
+    most 8, then More), and under a reminder / summary a button that sends
+    today's list (a reminder gets old). None when nothing is open."""
+    entries = _show_entries(group)
+    if not entries:
+        return None
+    rows = [[{"text": label, "callback_data": data}] for label, data in entries[start:start + SHOW_MAX]]
+    rest = len(entries) - start - SHOW_MAX
+    if rest > 0:
+        rows.append([{"text": f"⬇️ More ({rest})", "callback_data": f"appr:more:{start + SHOW_MAX}"}])
+    if kind != "todo":
+        rows.append([{"text": "📋 What is waiting now?", "callback_data": "appr:list:0"}])
+    return {"inline_keyboard": rows}
+
+
+@english
+def _show_more(group, start) -> str:
+    try:
+        start = max(int(start), 0)
+    except (TypeError, ValueError):
+        start = 0
+    entries = _show_entries(group)
+    if start >= len(entries):
+        send_message(group, todo_message(group), todo_markup(group))
+        return "Here is the list as it is now."
+    last = min(start + SHOW_MAX, len(entries))
+    send_message(group, f"📋 <b>WAITING FOR A COORDINATOR</b> · {start + 1} to {last} of {len(entries)}", todo_markup(group, "todo", start))
+    return "More below."
+
+
+@english
+def _group_help(group) -> str:
+    lines = ["ℹ️ <b>WHAT YOU CAN DO HERE</b>",
+             "1. 🟡 A swap needs an answer: tap ✅ Approve or ❌ Decline under it.",
+             "2. 📝 A TO DO: change the schedule, then tap ✅ Done under it.",
+             "3. Send /todo to see everything that is waiting. Tap a Show button to bring that item down here with its buttons."]
+    if (_coord.get("plain") or {}).get(str(_gid(group))):
+        lines.append("You can also just type: todo")
+    return "\n".join(lines)
+
+
+def _plain_seen(group, raw: str, message) -> None:
+    """The bot was shown an ordinary message of this group (not a command, not
+    a reply to the bot, not a mention of it): it can read plain words here."""
+    msg = message if isinstance(message, dict) else {}
+    reply = msg.get("reply_to_message")
+    if isinstance(reply, dict) or "@" in raw or (_coord.get("plain") or {}).get(str(group)):
+        return
+    with _req_lock:
+        _cs("plain")[str(group)] = True
+
+
+# ---- 3. reminders that reach people ----------------------------------------------
+def _swap_first_day(rec: dict):
+    days = [_parse_mdy(d) for d in (rec.get("give_day"), (rec.get("partner") or {}).get("day")) if d]
+    days = [d for d in days if d is not None]
+    return min(days) if days else None
+
+
+def _swap_soon(rec: dict) -> bool:
+    """The swap's (first) shift is today or tomorrow."""
+    day = _swap_first_day(rec)
+    return day is not None and (day - _today()).days <= 1
+
+
+def _swap_urgent(rec: dict, local) -> bool:
+    """Nobody answered and the shift is close: today, or tomorrow and it is
+    past midday (the morning belongs to the daily summary)."""
+    day = _swap_first_day(rec)
+    if day is None:
+        return False
+    left = (day - _today()).days
+    return left <= 0 or (left == 1 and local.hour >= URGENT_NOON)
+
+
+def _day_close(day, local) -> bool:
+    """'The evening before': the day is today, or tomorrow and it is evening."""
+    if day is None:
+        return False
+    left = (day - _today()).days
+    return left <= 0 or (left == 1 and local.hour >= EVE_HOUR)
+
+
+def _swap_near(rec: dict, local) -> bool:
+    return _swap_soon(rec)
+
+
+def _mark_listed(rec: dict, stamp: str) -> None:
+    """A reminder or summary just listed this swap / TO DO."""
+    if rec.get("status") == "pending" or "key" in rec:
+        rec.setdefault("rem_at", stamp)
+    for slot in ("todo", "undo"):
+        cur = rec.get(slot)
+        if isinstance(cur, dict) and cur.get("state") == "open":
+            cur.setdefault("rem_at", stamp)
+
+
+def _approver_mentions(today: str) -> str:
+    """A line that mentions each SWAP_APPROVERS coordinator by name (a mention
+    notifies even when the group is muted), at most once a day per person."""
+    if not SWAP_APPROVERS:
+        return ""
+    out = []
+    with _req_lock:
+        book, names = _cs("mention"), _cs("names")
+        for uid in sorted(SWAP_APPROVERS):
+            if uid <= 0 or uid == ANON_ADMIN_ID or book.get(str(uid)) == today:
+                continue
+            book[str(uid)] = today
+            known = names.get(str(uid)) if isinstance(names.get(str(uid)), list) else []
+            name = (known[0] if known else "") or (users.get(uid) or {}).get("first_name") or "coordinator"
+            out.append(f'<a href="tg://user?id={uid}">{_esc(name)}</a>')
+    return "👋 " + ", ".join(out) if out else ""
+
+
+def _dm_approvers(group, now) -> None:
+    """The list of open items, to each SWAP_APPROVERS coordinator's own chat
+    with the bot (a private chat is not muted with the group). They must have
+    started the bot once: a refusal is remembered and that person is tried
+    again only after a day."""
+    if not SWAP_APPROVERS:
+        return
+    with use_lang("en"):
+        text = todo_message(group, "private")
+    for uid in sorted(SWAP_APPROVERS):
+        if uid <= 0 or uid == ANON_ADMIN_ID:
+            continue
+        off = _when(_cs("dm_off").get(str(uid)))
+        if off is not None and now - off < DM_RETRY:
+            continue
+        try:
+            result = call("sendMessage", {"chat_id": uid, "text": _tag(text), "parse_mode": "HTML"}) or {}
+        except Exception:  # noqa: BLE001
+            logger.exception("A coordinator's private reminder failed")
+            continue
+        with _req_lock:
+            if result.get("ok"):
+                _cs("dm_off").pop(str(uid), None)
+            elif _refused_for_good(result):
+                _cs("dm_off")[str(uid)] = now.isoformat(timespec="seconds")
+        if not result.get("ok") and _refused_for_good(result):
+            logger.warning("A coordinator on SWAP_APPROVERS cannot be messaged privately (has not started the bot, or blocked it)")
+            _alert_owner(f"approver-dm-{uid}", f"The coordinator with Telegram id {uid} cannot get private reminders: they have "
+                                               "not started the bot (or blocked it). Ask them to open the bot and press Start.")
+        elif not result.get("ok"):
+            _queue_message(uid, text, None, idem=f"dm:{group}:{uid}:{now.isoformat(timespec='minutes')}", ttl=6, quiet=True)
+
+
+def _coord_tick_people(now, quiet: bool, local) -> bool:
+    """Once a minute, for the VOLUNTEERS of a swap (nobody has to write first):
+    - a swap the group refused is posted as soon as it can be (_held_retry);
+    - a swap whose day has passed is closed and both are told;
+    - the evening before the shift (or on the day) and still no answer:
+      'No coordinator has answered. Your shift is unchanged ...';
+    - a TO DO nobody marked Done in 24 hours (or by the evening before the new
+      shift): 'Your new shift is NOT confirmed yet ...', once.
+    Nothing is sent at night. True when something changed."""
+    changed = _held_retry(now)
+    if quiet:
+        return changed
+    stamp = now.isoformat(timespec="seconds")
+    expire, eve, late = [], [], []
+    with _req_lock:
+        for a_chat, a in list(users.items()):
+            for aid, rec in (a.get("approvals") or {}).items():
+                if not isinstance(rec, dict):
+                    continue
+                status = rec.get("status")
+                if status not in ("pending", "approved"):
+                    continue
+                partner = rec.get("partner") or {}
+                if not _dates_ok(*[d for d in (rec.get("give_day"), partner.get("day")) if d]):
+                    if not rec.get("forms"):
+                        expire.append((a_chat, a))
+                    continue
+                asked = _when(rec.get("since") or rec.get("created"))
+                if (status == "pending" and not rec.get("eve_told") and asked is not None and now - asked >= URGENT_AFTER
+                        and _day_close(_swap_first_day(rec), local)):
+                    rec["eve_told"] = stamp
+                    eve.append((a_chat, aid, rec))
+                cur = rec.get("todo") if isinstance(rec.get("todo"), dict) else {}
+                opened = _when(cur.get("at"))
+                if status == "approved" and cur.get("state") == "open" and not cur.get("vol_told") and opened is not None \
+                        and not rec.get("back"):
+                    people = _swap_people(a_chat, rec)
+                    takes = [_parse_mdy(p["take"][0]) for p in people if p["take"] and p["take"][0]]
+                    takes = [d for d in takes if d is not None]
+                    if now - opened >= DONE_TRUTH_AFTER or (now - opened >= URGENT_AFTER and takes and _day_close(min(takes), local)):
+                        cur["vol_told"] = stamp
+                        late.append((aid, people, dict(rec.get("forms") or {})))
+    seen = set()
+    for a_chat, a in expire:
+        if a_chat not in seen:
+            seen.add(a_chat)
+            _expire_swaps(a_chat, a, here=False)
+    for a_chat, aid, rec in eve:
+        for p in _swap_people(a_chat, rec):
+            if p["chat"] not in users:
+                continue
+            stop = f"swstop:swdrop:{aid}" if p["key"] == "a" else f"swstop:trade:out:{rec.get('trade')}"
+            _tell(p["chat"], _L(N("⏰ No coordinator has answered your swap for {shift} yet. Your shift is unchanged: "
+                                  "please come, or call a coordinator."), shift=_L_shift(p["day"], p["part"])),
+                  [[[_L(SWAP_CANCEL), stop]]] + _L_MENU_ROW, key=f"sweve:{aid}:{p['chat']}", quiet=True)
+    for aid, people, forms in late:
+        for p in people:
+            if p["key"] not in forms or p["chat"] not in users:
+                continue
+            day, part = p["take"]
+            new = _L_esc(_L_shift(day, part) if day and part else _L_old(p.get("instead") or ""))
+            if (forms[p["key"]] or {}).get("s") == "Applied":
+                spec = _L(N("⚠️ You are marked off for {old}. Your new shift {new} is <b>NOT confirmed yet</b>. "
+                            "Please check with a coordinator."), old=_L_shift(p["day"], p["part"]), new=new)
+            else:
+                spec = _L(N("⚠️ Your new shift {new} is <b>NOT confirmed yet</b>. Please check with a coordinator."), new=new)
+            _tell(p["chat"], spec, _L_MENU_ROW, key=f"swlate:{aid}:{p['chat']}", quiet=True)
+    _gitems_prune(now)
+    return changed or bool(expire or eve or late)
+
+
+# ---- 6. the group's other TO DOs --------------------------------------------------
+def _gitems_open() -> list:
+    return [it for it in _cs("items").values() if isinstance(it, dict) and it.get("state") == "open"]
+
+
+def _gitems_prune(now) -> None:
+    with _req_lock:
+        items = _cs("items")
+        for ident, it in list(items.items()):
+            closed = _when(it.get("closed_at")) if isinstance(it, dict) else None
+            if not isinstance(it, dict) or (it.get("state") != "open" and (closed is None or now - closed > GITEM_KEEP)):
+                del items[ident]
+
+
+@english
+def _gitem_title(it: dict) -> str:
+    title = " ".join(str(it.get("title") or "").split()) or "TO DO"
+    return _esc(title) if not title[0].isalnum() else f"📝 TO DO · {_esc(title.upper())}"
+
+
+@english
+def _gitem_tail(it: dict) -> str:
+    """One line for the lists: 'FORM RESULT MISSING · <who> · <which shift>'.
+    The heading above the list already says TO DO, so the title drops it. A
+    first line that is only the person is followed by the second (the dates)."""
+    title = re.sub(r"^\W*TO DO\s*·\s*", "", str(it.get("title") or "")).strip() or _gitem_title(it)
+    lines = [re.sub(r"^\W+", "", str(x)).strip() for x in it.get("lines") or []]
+    lines = [x for x in lines if x]
+    keep = lines[:1] if lines and re.search(r"\d", lines[0]) else lines[:2]
+    return _esc(" · ".join([title.upper() if title[0].isalnum() else title] + keep))
+
+
+@english
+def _gitem_render(ident, it: dict):
+    """(text, buttons) of a TO DO of the group, from its saved state alone."""
+    state = it.get("state")
+    if state == "done":
+        return f"✅ <b>DONE by {_esc(it.get('by') or 'a coordinator')}</b> · {_gitem_tail(it)}", _NO_BUTTONS
+    if state != "open":
+        note = _esc(it.get("note") or "")
+        return f"✅ <b>NO LONGER NEEDED</b>{' · ' + note if note else ''} · {_gitem_tail(it)}", _NO_BUTTONS
+    lines = [f"<b>{_gitem_title(it)}</b>"] + [_esc(x) for x in it.get("lines") or []]
+    return "\n".join(lines), kb([[("✅ Done", f"appr:gdone:{ident}")]])
+
+
+def _open_gitems(group) -> list:
+    """The open TO DOs of this group that are not swaps, oldest first, in the
+    shape of _open_items' entries: (time, message id, one-line text, record)."""
+    group = _gid(group)
+    with _req_lock:
+        out = [(it.get("at") or "", next((p[1] for p in it.get("posts") or [] if p and _gid(p[0]) == group), None),
+                _gitem_tail(it), it)
+               for it in _gitems_open() if group in {_gid(g) for g in it.get("groups") or []}]
+    return sorted(out, key=lambda x: x[0])
+
+
+def _lock_is_mine() -> bool:
+    try:
+        return bool(_req_lock._is_owned())  # (RLock: true when THIS thread holds it)
+    except Exception:  # noqa: BLE001
+        return True
+
+
+def post_group_todo(side, title, lines, key) -> bool:
+    """Post ONE item in that side's coordinators' group that somebody has to
+    do by hand:
+        📝 TO DO · <TITLE>          (a title that starts with its own emoji is used as it is)
+        <lines ...>                  (plain text; names etc. are escaped here)
+        [✅ Done]
+    It is in /todo, the reminders and the daily summary until a coordinator
+    taps Done (first tap wins) or close_group_todo(key) takes it away.
+    Idempotent per key: a second call with a key that was already posted
+    (open, done or closed, for 14 days) does nothing. side: "e" / "i"; any
+    other value posts in every coordinators' group. The post goes through
+    the durable queue (saved, retried). True when the item exists (now or
+    from before); False when there is no coordinators' group to post in.
+    Never raises. When Done is tapped, on_group_todo_done(key, first name)
+    is called if a function of that name exists."""
+    try:
+        if not SWAP_ENABLED:
+            return False
+        groups = [SWAP_APPROVAL_CHATS.get(side)] if side in SWAP_APPROVAL_CHATS else list(SWAP_APPROVAL_CHATS.values())
+        groups = [_gid(g) for g in groups if g is not None]
+        groups = [g for i, g in enumerate(groups) if g not in groups[:i]]
+        if not groups:
+            return False
+        if isinstance(lines, str):
+            lines = lines.split("\n")
+        ident = hashlib.sha1(str(key).encode("utf-8")).hexdigest()[:12]
+        with _req_lock:
+            items = _cs("items")
+            if ident in items:
+                return True
+            items[ident] = {"id": ident, "key": str(key), "side": side if side in SWAP_APPROVAL_CHATS else None,
+                            "title": str(title or "")[:120], "lines": [str(x)[:300] for x in list(lines or [])[:12]],
+                            "state": "open", "at": _utcnow().isoformat(timespec="seconds"), "groups": groups, "posts": []}
+            for g in groups:
+                _group_outbox.append((g, "", None, {"gitem": ident}))
+        if not _lock_is_mine():
+            _flush_group_outbox()  # (called with the lock held: the retry clock sends it within 20 seconds)
+        return True
+    except Exception:  # noqa: BLE001
+        logger.exception("post_group_todo failed")
+        return False
+
+
+def close_group_todo(key, note: str = "") -> bool:
+    """The condition that caused a post_group_todo item is gone (the result
+    arrived, the volunteer cancelled): the item leaves the lists and its post
+    becomes one line, '✅ NO LONGER NEEDED · <note> · ...'. True when an open
+    item was closed. Never raises."""
+    try:
+        ident = hashlib.sha1(str(key).encode("utf-8")).hexdigest()[:12]
+        with _req_lock:
+            it = _cs("items").get(ident)
+            if not isinstance(it, dict) or it.get("state") != "open":
+                return False
+            it.update({"state": "closed", "note": str(note or "")[:200], "closed_at": _utcnow().isoformat(timespec="seconds")})
+            for g, m in [p for p in it.get("posts") or [] if p and len(p) == 2]:
+                if m and m is not True:
+                    _group_outbox.append((g, "", None, {"gitem": ident, "edit": m}))
+        if not _lock_is_mine():
+            _flush_group_outbox()
+        return True
+    except Exception:  # noqa: BLE001
+        logger.exception("close_group_todo failed")
+        return False
+
+
+@english
+def _gitem_done(group, ident, from_user: dict, message_id) -> str:
+    """'Done' under a TO DO of the group. First tap wins."""
+    with _req_lock:
+        it = _cs("items").get(ident)
+        if not isinstance(it, dict) or group not in {_gid(g) for g in it.get("groups") or []}:
+            return "This is no longer needed."
+        won = it.get("state") == "open"
+        if won:
+            it.update({"state": "done", "by": _by_first(from_user), "closed_at": _utcnow().isoformat(timespec="seconds")})
+        text, markup = _gitem_render(ident, it)
+        targets = [tuple(p) for p in it.get("posts") or [] if p and len(p) == 2 and p[1] and p[1] is not True]
+        state, by, key = it.get("state"), it.get("by"), it.get("key")
+    if message_id and (group, message_id) not in targets:
+        targets.append((group, message_id))
+    for g, m in targets:
+        result = _gcall("editMessageText", {"chat_id": g, "message_id": m, "parse_mode": "HTML", "text": _tag(text),
+                                            "reply_markup": markup})
+        if _edit_retry(result):
+            _queue_message(g, "", None, gitem=ident, edit=m)
+    if not won:
+        return f"Already done by {by or 'a coordinator'}." if state == "done" else "This is no longer needed."
+    try:
+        hook = globals().get("on_group_todo_done")
+        if callable(hook):
+            hook(key, by)
+    except Exception:  # noqa: BLE001
+        logger.exception("on_group_todo_done failed")
+    return "Done. Thank you."
+
+
+@english
+def _show_gitem(group, ident) -> str:
+    with _req_lock:
+        it = _cs("items").get(ident)
+        if not isinstance(it, dict) or it.get("state") != "open" or group not in {_gid(g) for g in it.get("groups") or []}:
+            return "This is no longer needed."
+        text, markup = _gitem_render(ident, it)
+        old = next((p[1] for p in it.get("posts") or [] if p and _gid(p[0]) == group), None)
+        tail = _gitem_tail(it)
+    new_id = _resend(group, text, markup, old, tail)
+    if new_id is None:
+        return "I could not post it. Please try again in a minute."
+    with _req_lock:
+        it["posts"] = [p for p in it.get("posts") or [] if not (p and _gid(p[0]) == group)] + [[group, new_id]]
+    save_users(sync=False)
+    return "Posted again below, with its button."
+
 
 
 def coord_loop() -> None:
@@ -7877,6 +10411,11 @@ def handle_command(chat_id, u, text, from_user):
         if has_profile(u) and not needs_last_name(u):
             reset_answers(u)
             show_trade_offer(chat_id, u, trade_code)
+            if u.get("step") != "trade_answer":
+                # (a link that is over, and another volunteer's question waits here: that one, too)
+                waiting = [q for q in _open_questions(chat_id) if q[2] != trade_code]
+                if waiting:
+                    show_trade_offer(chat_id, u, waiting[0][2])
             return True
         # No profile yet: set it up first, then show the offer.
         u["_pending_trade"] = trade_code
@@ -7894,6 +10433,11 @@ def handle_command(chat_id, u, text, from_user):
                 prompt_last_name_heal(chat_id, u)
                 return True
             reset_answers(u)
+            waiting = _open_questions(chat_id) if SWAP_ENABLED and cmd == "/start" else []
+            if waiting:
+                # Another volunteer's question waits for an answer: /start shows it first, whatever came with it.
+                show_trade_offer(chat_id, u, waiting[0][2])
+                return True
             ask_entry_choice(chat_id)
         else:
             resume_signup(chat_id, u, from_user)
@@ -7914,7 +10458,11 @@ def handle_text(chat_id, u, text, from_user):
     if text.strip().lower() == "profile":
         text = "/profile"
     if text.startswith("/"):
+        if text.split()[:1] and text.split()[0].lower().split("@")[0] == "/menu":
+            text = "/start"  # r5 vol: /menu is in the "/" list (ensure_commands)
         if handle_command(chat_id, u, text, from_user):
+            return
+        if _unknown_command(chat_id, u, text, from_user):  # r5 vol: never stored as an answer
             return
     step = u.get("step")
 
@@ -8088,6 +10636,10 @@ CONTACT_REPEAT_SECONDS = 60
 
 def handle_contact(chat_id, u, contact, from_user=None, repeat=False):
     from_user = from_user or {}
+    if SWAP_ENABLED and has_profile(u) and "_np" not in u and u.get("step") == "swap_who" and _swap_ready(u.get("_swap") or {}):
+        # "Who are you swapping with?" is open: this card is the OTHER volunteer's.
+        _who_contact(chat_id, u, contact)
+        return
     if has_profile(u) and "_np" not in u:
         # Already signed in: a contact card never overwrites the saved phone.
         handle_other(chat_id, u, {}, from_user)
@@ -8103,6 +10655,13 @@ def handle_contact(chat_id, u, contact, from_user=None, repeat=False):
     phone = "".join(ch for ch in i18n.gu_digits(contact.get("phone_number")) if ch.isdigit())
     if len(phone) < 7:
         resume_signup(chat_id, u, from_user, T("Please use the buttons, or type your answer."))
+        return
+    if not owner:
+        # r5 vol (reality a #6): the Share button always sends contact.user_id = the sender. A card
+        # WITHOUT it comes from the attach menu / the address book (a relative, anybody): never saved
+        # as the volunteer's own number unasked. "Is this your number?" Yes / No.
+        u["_guess_phone"] = phone
+        ask_phone_check(chat_id, u)
         return
     now = time.monotonic()
     again = (repeat and _draft(u).get("phone") == phone and u.get("step") == "side"
@@ -8177,6 +10736,10 @@ def handle_callback(chat_id, u, data, from_user, message_id=None):
                 u["first_name"] = first
                 u["last_name"] = last
                 reset_answers(u)
+                if SWAP_ENABLED and (was_new or np is not None):
+                    waiting = _claim_questions(chat_id, u)  # asked before they signed up: the question comes first
+                    if waiting and not u.get("_pending_trade"):
+                        u["_pending_trade"] = waiting
                 if was_new:
                     u["_hello"] = T("You're all set, {first}. 🙏", first=html.escape(first, quote=False)) + "\n"
                 elif np is not None:
@@ -8226,7 +10789,7 @@ def handle_callback(chat_id, u, data, from_user, message_id=None):
         return
     if SWAP_ENABLED and kind in ("latest", "mine") and value.startswith("undo:") and swap_undo(chat_id, u, value[5:]):
         return
-    if kind in ("swgive", "swto", "swwant", "swhow", "trade") and SWAP_ENABLED:
+    if kind in ("swgive", "swto", "swwant", "swhow", "swwho", "trade") and SWAP_ENABLED:
         handle_swap_callback(chat_id, u, kind, value, message_id)
         return
 
@@ -8410,6 +10973,8 @@ def handle_callback(chat_id, u, data, from_user, message_id=None):
 
 
 def process_update(update: dict):
+    if isinstance(update, dict) and "my_chat_member" in update:
+        return handle_my_chat_member(update)  # r5 group: the bot was removed from / put back into a group
     update = _clean_update(update)
     if update is None:
         return  # not for this bot
@@ -8422,7 +10987,8 @@ def process_update(update: dict):
             answer_callback(cq["id"])
         return
     try:
-        _dispatch_update(update)
+        with _chat_turn(update):  # r5 vol: one chat = one update at a time, in the order they arrived
+            _dispatch_update(update)
     finally:
         # Persist after every update, whatever happened -- see DATA_DIR /
         # load_users() / save_users() above. It's exactly what stops a
@@ -8430,6 +10996,66 @@ def process_update(update: dict):
         # in-progress report.
         _touch(update)
         save_users(sync=False)
+
+
+# r5 vol (reality a #5): the webhook runs one thread per update and Telegram keeps up to 10 connections
+# open, so two updates of ONE chat (an album, two fast taps, a contact followed by a tap) were handled
+# at the same moment on the same record. Now each chat (a volunteer's, and a coordinators' group) has a
+# line: updates are handled one after another, first come first served. Different chats never wait for
+# each other. Nobody waits for ever: after CHAT_TURN_WAIT seconds an update goes ahead anyway.
+CHAT_TURN_WAIT = 60.0
+_chat_lines: dict = {}
+_chat_lines_lock = threading.Lock()
+_chat_held = threading.local()
+
+
+def _update_chat(update):
+    if not isinstance(update, dict):
+        return None
+    for key in ("callback_query", "message", "edited_message"):
+        holder = update.get(key)
+        if isinstance(holder, dict):
+            msg = holder.get("message") if key == "callback_query" else holder
+            chat = msg.get("chat") if isinstance(msg, dict) else None
+            if isinstance(chat, dict) and _is_chat_id(chat.get("id")):
+                return chat["id"]
+    return None
+
+
+class _chat_turn:
+    def __init__(self, update):
+        self.chat = _update_chat(update)
+        self.me = None
+
+    def __enter__(self):
+        held = getattr(_chat_held, "chats", None)
+        if held is None:
+            held = _chat_held.chats = set()
+        if self.chat is None or self.chat in held:
+            return self  # (no chat, or this thread already has this chat's turn)
+        self.me = threading.Event()
+        with _chat_lines_lock:
+            line = _chat_lines.setdefault(self.chat, [])
+            line.append(self.me)
+            first = line[0] is self.me
+        if not first and not self.me.wait(CHAT_TURN_WAIT):
+            logger.error("An update waited %d s for its chat's turn; handled anyway", int(CHAT_TURN_WAIT))
+        held.add(self.chat)
+        return self
+
+    def __exit__(self, *exc):
+        if self.me is None:
+            return False
+        _chat_held.chats.discard(self.chat)
+        with _chat_lines_lock:
+            line = _chat_lines.get(self.chat) or []
+            if self.me in line:
+                line.remove(self.me)
+            if line:
+                line[0].set()
+            else:
+                _chat_lines.pop(self.chat, None)
+        return False
 
 
 def _run_update(update) -> None:
@@ -8452,6 +11078,11 @@ def _collapse_tapped(chat_id, cq: dict) -> None:
         msg = cq.get("message") or {}
         message_id = msg.get("message_id")
         if kind == "cal" or not message_id:
+            return
+        if kind == "fc" and data.startswith("fc:yes:"):
+            # r5 vol: keep the form button ("Open the form again") under the question they answered Yes to
+            keep = [row for row in (msg.get("reply_markup") or {}).get("inline_keyboard", []) if any(b.get("url") for b in row)]
+            edit_markup(chat_id, message_id, {"inline_keyboard": keep})
             return
         if kind == "confirm":
             # Keep the summary's formatting; just take the buttons away.
@@ -8551,7 +11182,7 @@ def _dispatch_inner(update: dict):
             return
         _prev_contact.pop(chat_id, None)
         _expire_swaps(chat_id, u)
-        _collapse_tapped(chat_id, cq)
+        _tap_begin(chat_id)  # r5 vol: the old buttons go AFTER the next screen is out (_tap_end below)
         try:
             handle_callback(chat_id, u, cq.get("data", ""), cq.get("from", {}), message_id)
         except (KeyError, ValueError, TypeError):
@@ -8563,31 +11194,42 @@ def _dispatch_inner(update: dict):
             else:
                 u["step"] = "phone"
                 start_profile(chat_id)
+        _tap_end(chat_id, cq)
         return
 
     message = update.get("message")
     if not message:
-        return
+        return  # (r5 vol: also an edited_message -- an edit of an earlier answer is ignored on purpose)
     chat_id = message["chat"]["id"]
     if (message["chat"].get("type") or "private") != "private":
         # A group: never start a conversation there. /chatid tells an admin
         # the number to put in SWAP_APPROVAL_CHAT.
+        if _group_service(chat_id, message):
+            return  # r5 group: Telegram upgraded the group (its id changed); open items were posted again
         if (message.get("text") or "").split("@")[0].strip().lower() == "/chatid":
-            send_message(chat_id, f"This group's id: <code>{chat_id}</code>")
+            send_message(chat_id, _chatid_text(chat_id))
         elif SWAP_ENABLED:
-            handle_group_text(chat_id, message.get("text") or "")  # /todo; everything else is ignored silently
+            handle_group_text(chat_id, message.get("text") or "", message)  # /todo, /help; everything else is ignored silently
         return
     u = get_user(chat_id)
     _vol_idle(u)  # r3 vol: a question left open for 30 minutes is dropped
     _expire_swaps(chat_id, u)
     repeat = _prev_contact.pop(chat_id, False)  # the update just before this one was a contact too
+    asked = u.pop("_asked", None)  # the newest message here is another volunteer's Yes / No question
 
+    if "users_shared" in message or "user_shared" in message:
+        handle_users_shared(chat_id, u, message, message.get("from", {}))  # 👥 Choose from my contacts
+        return
     if "contact" in message:
         _prev_contact[chat_id] = True
         handle_contact(chat_id, u, message["contact"], message.get("from", {}), repeat)
         return
 
     text = message.get("text", "")
+    if text and asked and _answer_typed(chat_id, u, asked, text):
+        return
+    if text and _late_day_word(chat_id, u, message, text):  # r5 vol: "sick today", delivered the next day
+        return
     if text:
         handle_text(chat_id, u, text, message.get("from", {}))
     else:
@@ -8595,10 +11237,460 @@ def _dispatch_inner(update: dict):
 
 
 # --------------------------------------------------------------------------
+# Round 5, volunteer side: the form clock (reality d: B1-B4, B8, B10, B11, B15, B16, S2, S3; c: #1)
+# --------------------------------------------------------------------------
+# The bot cannot see a tap on the form button, the form opening, or Submit. It
+# knows a form went through only when the flow reports a result. So every
+# last-step screen (absence, cancel, undo, both steps of "Change dates", an
+# approved swap) starts a clock on its request record, kept in the saved state
+# (rec["fc"]) and driven by form_tick() once a minute:
+#   10 min without a result  -> the volunteer is ASKED (a pushed, queued message)
+#                               "Did you press Submit on the form for <dates>?"
+#   Yes                      -> thanked; 20 min later (5 when the shift is today
+#                               or tomorrow morning) still no result: ONE item in
+#                               the coordinators' group + ONE owner alert
+#   no answer for 2 h        -> one reminder (never at night; sooner before a shift)
+#   shift time or 24 h       -> closed with a final message. Never silently.
+# A result that arrives at any point is handled as always (the record still
+# matches for MATCH_WINDOW), and closes the coordinators' item.
+FORM_ASK_AFTER = datetime.timedelta(minutes=10)
+FORM_ESCALATE_AFTER = datetime.timedelta(minutes=20)
+FORM_ESCALATE_SOON = datetime.timedelta(minutes=5)     # the shift is today or tomorrow morning
+FORM_REMIND_AFTER = datetime.timedelta(hours=2)
+FORM_REMIND_MIN = datetime.timedelta(minutes=20)
+FORM_CLOSE_AFTER = datetime.timedelta(hours=24)
+FORM_CLOSE_MIN = datetime.timedelta(hours=3)           # never closed sooner than this after its screen
+FORM_LEGACY = datetime.timedelta(hours=72)             # older than this with no clock: a form of an earlier build
+LINK_UNOPENED_AFTER = datetime.timedelta(hours=3)      # a swap link that nobody opened: the asker is told once
+PENDING_STALE = datetime.timedelta(days=3)
+PENDING_NEAR_DAYS = 7
+FORM_TICK_SECONDS = 60
+_NOT_DONE_HEAD = N("⚠️ <b>NOT done yet: one more step</b>")
+_ONE_MORE_STEP = N("👉 Tap the button below, then press the <b>Submit</b> button at the very bottom of the form.")
+_DONE_ONLY_WHEN = N("You are done only when the form page says “Your response was submitted”.")
+_WILL_MESSAGE = N("I'll message you here when the form reaches me (usually a minute).")
+_NOT_HEARD = N("I haven't heard from the form yet.")
+_FC_YES = N("✅ Yes, I pressed Submit")
+_FC_OPEN = N("👉 Open the form again")
+_FC_NO = N("❌ I don't need it")
+_FC_ASK = {"absence": N("Did you press <b>Submit</b> on the form for {when}?"),
+           "back_in": N("Did you press <b>Submit</b> on the form to say you can come {when}?"),
+           "swap": N("Did you press <b>Submit</b> on the form for your swap ({when})?")}
+_FC_REMIND = N("⏰ I still haven't heard from the form for {when}. Did you press <b>Submit</b> on the form?")
+_FC_FINAL = {"absence": N("I never heard from the form for {when}. If you still can't come, please tell a coordinator or start again."),
+             "back_in": N("I never heard from the form for {when} (you can come). If you want to come, please tell a coordinator "
+                          "or start again."),
+             "swap": N("I never heard from the form for your swap ({when}). As far as I know your shift has NOT changed. "
+                       "Please tell a coordinator.")}
+_FC_TOLD = N("I still have not received your form for {when}. I've told the coordinators so nobody misses it.")
+_FC_NOT_TOLD = N("I still have not received your form for {when}. I could not tell the coordinators myself: "
+                 "please tell a coordinator, so nobody misses it.")
+_C2_ASK_ON = N("✅ You are back on the schedule for {when}.\n⚠️ <b>You have NOT reported new dates yet.</b>")
+_C2_ASK = N("⚠️ <b>You have NOT reported new dates yet.</b> (You were changing {when}.)")
+_C2_FINAL = N("⚠️ You never reported new dates after cancelling {when}. You are <b>NOT marked off for any new dates</b>. "
+              "If you will be away, please report it from the menu.")
+_form_stats = {"last_result": ""}  # r5 ops reads form_clock_stats()
+
+
+def _fc_kind(rec: dict) -> str:
+    if rec.get("swap") or rec.get("swap_aid"):
+        return "swap"
+    return "back_in" if rec.get("kind") == "back_in" else "absence"
+
+
+def _shift_start(rec: dict) -> "datetime.datetime | None":
+    """When the first shift of this request starts, in UTC: 7:00 New York on
+    its first day (12:00 for an afternoon). The bot has no shift times; this
+    is 'the morning of' / 'noon of' the day."""
+    first, _last = _rec_dates(rec)
+    if first is None:
+        return None
+    hour = 12 if rec.get("part_of_day") == PART_LABELS["pm"] else 7
+    guess = datetime.datetime(first.year, first.month, first.day, hour, tzinfo=datetime.timezone.utc)
+    offset = _coord_local(guess).utcoffset() or datetime.timedelta(hours=-5)
+    return guess - offset
+
+
+def _shift_soon(rec: dict) -> bool:
+    """The shift is today, or tomorrow morning."""
+    first, _last = _rec_dates(rec)
+    today = _today()
+    if first is None:
+        return False
+    return first <= today or (first == today + datetime.timedelta(days=1) and rec.get("part_of_day") != PART_LABELS["pm"])
+
+
+def _form_url_of(u: dict, rec: dict) -> str:
+    if rec.get("form_url"):
+        return rec["form_url"]
+    try:
+        return _unsent_url(u, rec) if rec.get("swap_aid") and rec.get("part_of_day") in _PART_KEY else ""
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def _open_forms(u: dict) -> list:
+    """Every request of this volunteer whose last-step screen was shown and
+    for which no result has come and the clock is not closed (any date: a
+    form for a day that has passed still gets its final message)."""
+    reqs = u.get("requests") or []
+    out = []
+    for r in reqs:
+        # ("sent": she came back through the thank-you page's link. That is her word, not a result: same clock.)
+        if (not isinstance(r, dict) or r.get("status") not in ("opened", "sent") or r.get("rid") or r.get("gone") or r.get("swap_off")
+                or r.get("superseded") or (r.get("fc") or {}).get("closed")):
+            continue
+        if r.get("swap") or r.get("swap_aid"):
+            if (not SWAP_ENABLED or not r.get("swap_aid") or r.get("kind") != "absence" or r.get("part_of_day") not in _PART_KEY
+                    or any(x is not r and x.get("swap_aid") == r["swap_aid"] and x.get("kind") == "absence"
+                           and not x.get("superseded") and x.get("status") in ("sent", "applied", "pending", "review")
+                           for x in reqs)):
+                continue
+        elif not r.get("form_url") and r.get("status") != "sent":
+            continue
+        out.append(r)
+    return out
+
+
+def _fc_due(rec: dict, now, quiet: bool) -> "str | None":
+    """What the clock of one open form asks for right now."""
+    created = _created(rec)
+    if created is None:
+        return None
+    fc = rec.get("fc") or {}
+    start = _shift_start(rec)
+    close_at = created + FORM_CLOSE_AFTER
+    if start is not None:
+        close_at = min(close_at, max(start, created + FORM_CLOSE_MIN))
+    if now - created > FORM_LEGACY and not fc:
+        return "drop"
+    if now >= close_at:
+        return None if quiet else "close"
+    asked = _when(fc.get("asked"))
+    if asked is None:
+        return "ask" if now - created >= FORM_ASK_AFTER else None
+    claimed = _when(fc.get("claimed"))
+    if claimed is not None:
+        if fc.get("esc"):
+            return None
+        return "escalate" if now - claimed >= (FORM_ESCALATE_SOON if _shift_soon(rec) else FORM_ESCALATE_AFTER) else None
+    if fc.get("rem"):
+        return None
+    due = asked + FORM_REMIND_AFTER
+    if start is not None:
+        due = min(due, max(asked + FORM_REMIND_MIN, start - datetime.timedelta(hours=1)))
+    return "remind" if now >= due and not quiet else None
+
+
+def _fc_rows(u: dict, rec: dict) -> list:
+    """The three answers under the question, as data (worded when it goes out)."""
+    ref, url = rec.get("ref"), _form_url_of(u, rec)
+    rows = [[[_L(_FC_YES), f"fc:yes:{ref}"]]]
+    if url:
+        rows.append([{"t": _L(_FC_OPEN), "url": url}])
+    if _fc_kind(rec) == "swap":
+        rows.append([[_L(SWAP_CANCEL), f"swstop:swcancel:{rec.get('swap_aid')}"]])
+    else:
+        rows.append([[_L(_FC_NO), f"fc:no:{ref}"]])
+    return rows
+
+
+def _fc_when(chat, rec: dict):
+    """The request's dates as data (worded in the reader's language when sent)."""
+    return {"f": "recwhen", "a": [chat, rec.get("ref")]}
+
+
+def _recwhen_say(chat, ref) -> str:
+    rec = next((r for r in (users.get(chat) or {}).get("requests") or [] if r.get("ref") == ref), None)
+    if rec is None:
+        raise KeyError("the request of a queued question is gone")
+    return _esc(_rec_when(rec))
+
+
+def _helper(name):
+    """A helper another area owns (alert_owner: r5 ops; post_group_todo / close_group_todo: r5 group), or None."""
+    fn = globals().get(name)
+    return fn if callable(fn) else None
+
+
+def _owner_alert(key: str, text: str) -> None:
+    try:
+        globals().get("alert_owner", lambda *a, **k: None)(key, text)
+    except Exception:  # noqa: BLE001 -- an alert never stops the clock
+        logger.exception("alert_owner failed")
+
+
+def _group_todo(side, title: str, lines: list, key: str) -> bool:
+    """One item for the coordinators. True only when it was really handed over."""
+    fn = _helper("post_group_todo")
+    if fn is None:
+        logger.error("No way to tell the coordinators (%s): post_group_todo is not available", title)
+        return False
+    try:
+        return fn(side, title, lines, key) is not False
+    except Exception:  # noqa: BLE001
+        logger.exception("post_group_todo failed")
+        return False
+
+
+def _group_todo_close(key: str, note: str) -> None:
+    fn = _helper("close_group_todo")
+    if fn is None:
+        return
+    try:
+        fn(key, note)
+    except Exception:  # noqa: BLE001
+        logger.exception("close_group_todo failed")
+
+
+@english
+def _todo_lines(u: dict, rec: dict) -> list:
+    """Who and what, in English, for the coordinators' group (no phone, no email)."""
+    side = T_dyn(SIDE_SHORT[u["side"]]) if u.get("side") in SIDE_SHORT else ""
+    who = f"{_full_name(u)} · {side}" if side else _full_name(u)
+    what = {"absence": "Absence", "back_in": "Can come after all", "swap": "Swap, gives up"}[_fc_kind(rec)]
+    return [who, f"{what}: {_rec_when(rec)}"]  # plain text: post_group_todo escapes it once
+
+
+def form_tick() -> bool:
+    """The form clock, once a minute (see the comment above). Everything it
+    needs is on the request records, so it carries on after a restart. True
+    when something changed (the caller saves)."""
+    now = _utcnow()
+    quiet = _quiet_hours(now)
+    acts, links = [], []
+    with _req_lock:
+        for chat, u in list(users.items()):
+            if not isinstance(u, dict) or not _is_chat_id(chat) or chat <= 0 or not has_profile(u):
+                continue
+            for rec in _open_forms(u):
+                what = _fc_due(rec, now, quiet)
+                if what:
+                    acts.append((what, chat, u, rec))
+            acts += [(what, chat, u, rec) for what, rec in _slow_items(u, now)]
+            if SWAP_ENABLED and not quiet:
+                for code, t in (u.get("trades") or {}).items():
+                    made = _when(t.get("created")) if isinstance(t, dict) else None
+                    if (made is not None and t.get("link") and not t.get("shown") and not t.get("opened") and not t.get("link_nudged")
+                            and not _is_chat_id(t.get("to")) and now - made >= LINK_UNOPENED_AFTER and _trade_open(t)):
+                        t["link_nudged"] = True
+                        links.append((chat, u, code, t))
+    for chat, u, code, t in links:
+        try:
+            # reality a #2: the share button only puts a DRAFT into the other chat; nothing is sent until Send is pressed
+            # (as data: worded in the language she reads when it goes out -- it may wait in the queue)
+            rows, name = [], bot_username()
+            if name:
+                share = "https://t.me/share/url?" + urllib.parse.urlencode(
+                    {"url": f"https://t.me/{name}?start=trade_{code}", "text": _share_text(u, t)}, quote_via=urllib.parse.quote)
+                rows.append([{"t": _L(N("📤 Send the question to them")), "url": share}])
+            rows += [[[_L(N("👥 Didn't get it? Choose them")), f"trade:pick:{code}"]],
+                     [[_L(SWAP_CANCEL), f"swstop:trade:cancel:{code}"]], [[_L(N("🏠 Menu")), "trade:menu"]]]
+            _tell(chat, _L(N("🟡 Nobody has opened your swap question for {shift} yet. It is only sent once you press Send ➤ "
+                             "in their chat."), shift=_L_shift(t["give_day"], t["give_part"])), rows, key=f"linknudge:{code}", quiet=True)
+        except Exception:  # noqa: BLE001
+            logger.exception("The reminder about an unopened swap link failed")
+    stamp = now.isoformat(timespec="seconds")
+    for what, chat, u, rec in acts:
+        try:
+            _fc_act(what, chat, u, rec, stamp)
+        except Exception:  # noqa: BLE001 -- one record never stops the others
+            logger.exception("The form clock failed for one request")
+    return bool(acts or links)
+
+
+def _fc_act(what: str, chat, u: dict, rec: dict, stamp: str) -> None:
+    ref, kind = rec.get("ref"), _fc_kind(rec)
+    with _req_lock:
+        flag = {"ask": "asked", "remind": "rem", "escalate": "esc", "close": "closed", "drop": "closed"}.get(what)
+        if flag:
+            fc = rec.setdefault("fc", {})
+            if fc.get(flag):
+                return
+            fc[flag] = stamp
+            if flag == "closed" and rec.get("status") == "sent":
+                rec["status"] = "opened"  # no longer listed as "waiting"; a late result still finds it
+        if what == "c2ask":
+            rec["c2_asked"] = stamp
+        elif what in ("c2close", "c2done"):
+            rec["c2_closed"] = stamp
+        elif what == "pending":
+            rec["pend_esc"] = stamp
+    if what == "ask":
+        _tell(chat, [_L(_FC_ASK[kind], when=_fc_when(chat, rec)), "\n", _L(_DONE_ONLY_WHEN)], _fc_rows(u, rec), key=f"fq:{ref}")
+    elif what == "remind":
+        _tell(chat, _L(_FC_REMIND, when=_fc_when(chat, rec)), _fc_rows(u, rec), key=f"fr:{ref}", quiet=True)
+    elif what == "escalate":
+        told = _group_todo(u.get("side"), "⚠️ TO DO · FORM RESULT MISSING", _todo_lines(u, rec) + [
+            "The volunteer says they submitted the form but no result reached the bot. Please check the schedule by hand."],
+            f"form-missing:{ref}")
+        with _req_lock:
+            rec["fc"]["told"] = bool(told)
+        _owner_alert("flow-silent", "A volunteer says they pressed Submit on the form, but no result has reached the bot. "
+                                    "Please check that the Power Automate flow is on and its runs succeed.")
+        _tell(chat, _L(_FC_TOLD if told else _FC_NOT_TOLD, when=_fc_when(chat, rec)), {"f": "menu"}, key=f"fe:{ref}")
+    elif what == "close":
+        _tell(chat, _L(_FC_FINAL[kind], when=_fc_when(chat, rec)), {"f": "menu"}, key=f"fx:{ref}", quiet=True)
+    elif what == "c2ask":
+        _tell(chat, _L(_C2_ASK_ON if rec.get("status") == "applied" else _C2_ASK, when=_fc_when(chat, rec)),
+              [[[_L(REPORT_NEW), "change:new"]], [[_L(N("❌ No new dates")), f"change:none:{ref}"]]], key=f"c2:{ref}")
+    elif what == "c2close":
+        _tell(chat, _L(_C2_FINAL, when=_fc_when(chat, rec)), {"f": "menu"}, key=f"c2x:{ref}", quiet=True)
+    elif what == "pending":
+        told = _group_todo(u.get("side"), "⚠️ TO DO · SAVED BUT NOT ON THE SCHEDULE", _todo_lines(u, rec) + [
+            "The form was saved because that month's schedule was not ready. It is still not applied. "
+            "Please mark it on the schedule by hand."], f"pending:{ref}")
+        with _req_lock:
+            rec["pend_told"] = bool(told)
+        _owner_alert("pending-stale", "A saved form is still waiting for its month's schedule. "
+                                      "Please check that the schedule file exists and that the nightly replay ran.")
+
+
+def _slow_items(u: dict, now) -> list:
+    """(action, record) for the two slower watchdogs: step 2 of "Change dates"
+    never done (d: B15) and a result "Pending" that stays pending (d: B6)."""
+    out = []
+    reqs = u.get("requests") or []
+    today = _today()
+    waiting = change_waiting(u)
+    in_step2 = bool((u.get("answers") or {}).get("_step2"))
+    form_open = any(r.get("kind") == "absence" for r in _open_forms(u))  # the new dates have their own clock
+    for i, r in enumerate(reqs):
+        if not isinstance(r, dict):
+            continue
+        first, last = _rec_dates(r)
+        if r.get("status") == "pending" and not r.get("pend_esc") and first is not None and last >= today:
+            base = _when(r.get("res_at")) or _created(r)
+            if (first - today).days <= PENDING_NEAR_DAYS or (base is not None and now - base >= PENDING_STALE):
+                out.append(("pending", r))
+        if r.get("kind") != "back_in" or not r.get("change") or r.get("no_new") or r.get("c2_closed"):
+            continue
+        got = _when(r.get("res_at"))
+        if got is None:
+            continue
+        if r is waiting:
+            if not r.get("c2_asked") and not in_step2 and not form_open and now - got >= FORM_ASK_AFTER:
+                out.append(("c2ask", r))
+        elif r.get("c2_asked"):
+            old = r.get("cancels") or r.get("trims")
+            went = ("sent", "applied", "pending", "review", "cancelled", "opened")
+            done = any(x.get("kind") == "absence" and x.get("status") in went and not x.get("gone")
+                       and (x.get("replaces") == old and old or x in reqs[i + 1:]) for x in reqs)
+            if done:
+                out.append(("c2done", r))      # new dates were reported: nothing to say
+            elif not _quiet_hours(now):
+                out.append(("c2close", r))     # the 24 hours are over and nothing was reported
+    return out
+
+
+def _fc_tap(chat_id, u: dict, value: str) -> bool:
+    """✅ Yes, I pressed Submit / ❌ I don't need it, under the bot's question."""
+    sub, _, ref = value.partition(":")
+    rec = next((r for r in u.get("requests") or [] if r.get("ref") == ref), None)
+    if rec is None or sub not in ("yes", "no"):
+        _menu_with_note(chat_id, u, T_dyn(NOTE_STALE))
+        return True
+    if rec.get("status") not in ("opened", "sent") or rec.get("rid"):
+        # The result came meanwhile: say what is true for it now.
+        send_message(chat_id, _status_line(u, rec), _menu_kb())
+        return True
+    if sub == "no":
+        _fc_forget(chat_id, u, rec)
+        return True
+    if rec.get("gone") or (rec.get("fc") or {}).get("closed"):
+        send_message(chat_id, T_dyn(_FC_FINAL[_fc_kind(rec)], when=_esc(_rec_when(rec))), _menu_kb())
+        return True
+    with _req_lock:
+        fc = rec.setdefault("fc", {})
+        fc.setdefault("asked", _utcnow().isoformat(timespec="seconds"))
+        fc.setdefault("claimed", _utcnow().isoformat(timespec="seconds"))
+    minutes = int((FORM_ESCALATE_SOON if _shift_soon(rec) else FORM_ESCALATE_AFTER).total_seconds() // 60)
+    if _helper("post_group_todo") is not None:
+        text = T("Thank you. I have not received it yet. If it has not reached me in {n} minutes, I will tell the "
+                 "coordinators so nobody misses it.", n=minutes)
+    else:
+        text = T("Thank you. I have not received it yet. If it has not reached me in {n} minutes, I will message you again.",
+                 n=minutes)
+    send_message(chat_id, text, _menu_kb())
+    return True
+
+
+def _fc_forget(chat_id, u: dict, rec: dict) -> None:
+    """❌ Forget it / ❌ I don't need it: the form is taken off the list, and
+    the answer is true whether or not Submit was pressed (d: B2)."""
+    with _req_lock:
+        rec["gone"] = True
+        rec.pop("form_url", None)
+        rec.setdefault("fc", {})["closed"] = _utcnow().isoformat(timespec="seconds")
+    when = _esc(_rec_when(rec, button="line"))
+    if rec.get("kind") == "back_in":
+        note = T("OK, {when} is off this list. If you already pressed Submit, the form WAS sent; "
+                 "to undo that use 🤒 Undo: I can't come. Otherwise nothing was sent.", when=when)
+    else:
+        note = T("OK, {when} is off this list. If you already pressed Submit, your absence WAS sent; to undo it use "
+                 "↩️ I can come. Otherwise nothing was sent.", when=when)
+    _menu_with_note(chat_id, u, note)
+
+
+def _fc_after_result(chat_id, ref) -> None:
+    """A result arrived for this request: the clock's questions that still
+    wait are dropped, and the coordinators' item is closed (called outside
+    _req_lock, right before the result message)."""
+    if not ref:
+        return
+    _form_stats["last_result"] = _utcnow().isoformat(timespec="seconds")
+    close = []
+    with _req_lock:
+        rec = next((r for r in (users.get(chat_id) or {}).get("requests") or [] if r.get("ref") == ref), None)
+        if rec is None:
+            return
+        rec.setdefault("res_at", _form_stats["last_result"])
+        keys = tuple(f"{p}:{ref}" for p in ("fq", "fr", "fx"))
+        _group_pending[:] = [i for i in _group_pending if i.get("idem") not in keys]
+        if (rec.get("fc") or {}).get("esc") and not rec["fc"].get("esc_closed"):
+            rec["fc"]["esc_closed"] = True
+            close.append((f"form-missing:{ref}", "The form's result has arrived. Nothing more to check."))
+        if rec.get("pend_esc") and rec.get("status") in ("applied", "cancelled") and not rec.get("pend_closed"):
+            rec["pend_closed"] = True
+            close.append((f"pending:{ref}", "It has been applied to the schedule."))
+    for key, note in close:
+        _group_todo_close(key, note)
+
+
+def form_clock_stats() -> dict:
+    """For the owner's /status and the "flow is silent" watchdog (r5 ops):
+    how many forms wait for a result, how many of them the volunteer says
+    were submitted, how long the oldest has waited, when a result last came."""
+    now, waiting, claimed, oldest = _utcnow(), 0, 0, 0
+    with _req_lock:
+        for u in list(users.values()):
+            if not isinstance(u, dict):
+                continue
+            for r in _open_forms(u):
+                created = _created(r)
+                if created is None or now - created > FORM_CLOSE_AFTER:
+                    continue
+                waiting += 1
+                claimed += 1 if (r.get("fc") or {}).get("claimed") else 0
+                oldest = max(oldest, int((now - created).total_seconds() // 60))
+    return {"waiting": waiting, "claimed": claimed, "oldest_min": oldest, "last_result": _form_stats["last_result"]}
+
+
+def form_loop() -> None:
+    while True:
+        time.sleep(FORM_TICK_SECONDS)
+        try:
+            if form_tick():
+                save_users()
+        except Exception:  # noqa: BLE001 -- the clock must never take the bot down
+            logger.exception("The form clock failed")
+
+
+# --------------------------------------------------------------------------
 # r3 robust: crash ordering, resend memory, pruning, log hygiene, rate limit
 # --------------------------------------------------------------------------
 
-_LOG_EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+")
+_LOG_EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+(?:@|%40)[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+")  # (r5 ops: also as written inside a URL)
 _LOG_PHONE_RE = re.compile(r"\+?\d{7,}|\(?\d{3}\)?[ .-]\d{3}[ .-]\d{4}")
 
 
@@ -8637,14 +11729,20 @@ def _secret_ok(given) -> bool:
 
 # Result endpoints: callers without the valid secret are limited, so the
 # last 4 digits of a phone cannot be guessed by trying them all.
-RESULT_RATE_PER_IP = 60
-RESULT_RATE_GLOBAL = 600
+# r5 ops (c#18): Power Automate calls from addresses it shares with every other
+# tenant, and one form can be reported up to three times (retries). The
+# count per address is therefore generous (it was 60); what stops guessing
+# is the number of DIFFERENT phone endings one address may try in a minute.
+# A caller with the valid secret (FLOW_RESULT_SECRET, &k=) is never limited.
+RESULT_RATE_PER_IP = 300
+RESULT_RATE_GLOBAL = 1500
+RESULT_RATE_DISTINCT = 40
 RESULT_RATE_WINDOW = 60.0
 _rate_lock = threading.Lock()
 _rate_hits: dict = {}  # ip (None = everybody) -> [window start, count]
 
 
-def _rate_ok(ip) -> bool:
+def _rate_ok(ip, who=None) -> bool:
     now = time.monotonic()
     with _rate_lock:
         if len(_rate_hits) > 5000:
@@ -8657,7 +11755,24 @@ def _rate_ok(ip) -> bool:
             slot[1] += 1
             if slot[1] > cap:
                 return False  # one busy address does not use up everybody's share
+            if key is not None and who:
+                tried = slot[2] if len(slot) > 2 else None
+                if tried is None:
+                    tried = set()
+                    slot.append(tried)
+                tried.add(str(who)[:16])
+                if len(tried) > RESULT_RATE_DISTINCT:
+                    return False
     return True
+
+
+def _rate_refused() -> None:
+    """A result was refused as 'too many': if that was the real flow, a
+    volunteer's confirmation is lost -- the owner must know."""
+    globals().get("alert_owner", lambda *a, **k: None)(
+        "result-rate-limited", "Requests to the bot's result address were refused because there were too many in one minute. "
+        "If that was the real flow, a volunteer's confirmation was lost. Set FLOW_RESULT_SECRET and add &k= to the flow's "
+        "address: requests with the secret are never limited.")
 
 
 def _is_chat_id(value) -> bool:
@@ -8878,6 +11993,12 @@ def _post_to_group(group, text, markup):  # noqa: F811 -- wraps the function of 
         _appr_index[aid] = chat_id
     save_users(sync=True)
     used, msg_id = _post_to_group_plain(group, text, markup)
+    if used is None and _refused_for_good(getattr(_crash_tls, "refused", None)):
+        # r5 group: the group refuses the bot (removed, no rights): trying again in a few minutes
+        # cannot help. The swap is kept as it is, with its post still to be made (_held_retry).
+        with _req_lock:
+            rec["held"] = _utcnow().isoformat(timespec="seconds")
+        return used, msg_id
     with _req_lock:
         rec.pop("_posting", None)
         if used is None:
@@ -8915,6 +12036,47 @@ def handle_approval_tap(group_chat, message_id, data, from_user):  # noqa: F811 
         with _req_lock:
             rec.pop("_tap", None)
     return toast
+
+
+# ---- r5 group: every tap in the coordinators' group passes here first ----------
+_approval_tap_r3 = handle_approval_tap
+
+
+@english
+def handle_approval_tap(group_chat, message_id, data, from_user):  # noqa: F811 -- wraps the one above
+    """r5 group: a tap on a post that stayed in the old (upgraded) group is
+    understood (but that message is never edited); the Show / More / list
+    buttons of the lists; Done of the group's own TO DOs; an anonymous admin
+    is 'an admin' (and is refused when SWAP_APPROVERS is set: nobody can tell
+    who it is)."""
+    from_user = dict(from_user) if isinstance(from_user, dict) else {}
+    now_id = _gid(group_chat)
+    if now_id != group_chat:
+        group_chat, message_id = now_id, None
+    verdict, _, ident = str(data).partition(":")[2].partition(":")
+    if verdict in ("more", "list"):
+        if group_chat not in _coord_groups():
+            return "This swap is closed."
+        if verdict == "more":
+            return _show_more(group_chat, ident)
+        send_message(group_chat, todo_message(group_chat), todo_markup(group_chat))
+        return "Here is the list as it is now."
+    if verdict == "show":
+        return _show_swap(group_chat, ident)
+    if verdict == "gshow":
+        return _show_gitem(group_chat, ident)
+    if from_user.get("id") == ANON_ADMIN_ID or from_user.get("is_bot") is True:
+        if SWAP_APPROVERS:
+            return 'Please switch off "Remain anonymous" in your admin rights for this group, then tap again.'
+        from_user = {"id": ANON_ADMIN_ID, "first_name": "an admin"}
+    elif verdict == "gdone" and SWAP_APPROVERS and from_user.get("id") not in SWAP_APPROVERS:
+        return "Only coordinators can answer this."
+    else:
+        _note_name(from_user)
+    if verdict == "gdone":
+        return _gitem_done(group_chat, ident, from_user, message_id)
+    return _approval_tap_r3(group_chat, message_id, data, from_user)
+
 
 
 _OLD_PART_RE = re.compile(r"· (AM|PM)\b(?!\))")
@@ -9019,6 +12181,7 @@ def resume_after_restart() -> int:
 
 
 def _resume_loop() -> None:
+    group_startup()  # r5 group: /todo and /help in the "/" menu of the coordinators' group; a basic group is reported
     while True:
         try:
             if not resume_after_restart():
@@ -9038,6 +12201,1120 @@ def startup_warnings() -> None:
 def _on_sigterm(signum, frame) -> None:
     flush_state()
     raise SystemExit(0)
+
+
+# --------------------------------------------------------------------------
+# r5 ops: the owner is told, in plain English and within minutes, when the
+# bot, the flow, the group or the storage stops working.
+#   alert_owner(key, text)        one line to OWNER_ALERT_CHAT, once per key per 6 h
+#   ops_tick()                    the minute check: watchdogs, hourly webhook check,
+#                                 daily backup, 8:05 heartbeat
+#   health_report()               GET /health for an outside monitor
+#   lease_*                       two copies of the bot never write the same file
+# Nothing here is stored in users.json: the small file ops.json next to it
+# holds the alert queue and the counters (an older build ignores it).
+# --------------------------------------------------------------------------
+import shutil
+
+
+def _owner_chats_env() -> list:
+    out = []
+    for part in re.split(r"[,;\s]+", os.environ.get("OWNER_ALERT_CHAT", "")):
+        if part.lstrip("-").isdigit() and int(part) not in out:
+            out.append(int(part))
+    return out[:2]
+
+
+OWNER_ALERT_CHATS = _owner_chats_env()  # the owner's private chat id and/or a small "bot health" group
+OWNER_BACKUP_TO_CHAT = os.environ.get("OWNER_BACKUP_TO_CHAT", "").strip() == "1"
+OWNER_ALERT_EVERY = datetime.timedelta(hours=6)   # the same key is not sent again sooner
+OWNER_KEEP = datetime.timedelta(hours=24)         # an alert that cannot be delivered is retried this long
+OWNER_QUEUE_MAX = 50
+OWNER_LOG_PER_HOUR = 10                           # forwarded ERROR lines per hour, whatever happens
+OWNER_TEXT_MAX = 700
+OPS_TICK_SECONDS = 60
+OPS_FAST_SECONDS = 5
+HEARTBEAT_AT = (8, 5)                             # New York
+BACKUP_KEEP = 7
+BACKUP_SUFFIX = ".bak-"
+FLOW_SILENT_AFTER = datetime.timedelta(minutes=30)
+FLOW_SILENT_WINDOW = datetime.timedelta(hours=6)
+QUEUE_STUCK_AFTER = datetime.timedelta(minutes=15)
+TELEGRAM_DOWN_AFTER = datetime.timedelta(minutes=5)
+TELEGRAM_PING_AFTER = datetime.timedelta(minutes=4)
+WEBHOOK_PENDING_MAX = 20
+DISK_FREE_MIN = 10 * 1024 * 1024
+SHUTDOWN_WAIT_SECONDS = 8.0                       # SIGTERM: in-flight updates get this long (the host should give 15)
+SHUTDOWN_HARD_SECONDS = 9.5
+
+
+def _build_id() -> str:
+    given = (os.environ.get("BUILD_ID") or os.environ.get("RAILWAY_GIT_COMMIT_SHA") or "").strip()
+    if given:
+        return re.sub(r"[^A-Za-z0-9._-]", "", given)[:12] or "unknown"
+    try:
+        with open(os.path.abspath(__file__), "rb") as f:
+            return "f" + hashlib.sha1(f.read()).hexdigest()[:7]
+    except Exception:  # noqa: BLE001
+        return "unknown"
+
+
+BUILD_ID = _build_id()
+_ops_lock = threading.RLock()
+_ops: dict = {"alerts": {}, "queue": [], "results": {}, "last_result": "", "hb_day": "", "starts": []}
+# What is only true for this process (never saved).
+_ops_mem: dict = {"started": None, "tg_ok": None, "tg_fail": None, "save_failed": None, "last_error": None,
+                  "volume": "", "recovery": "", "webhook": "", "hourly": None, "superseded": False, "lease": False,
+                  "fresh_disk": False, "probe": None, "log_times": [], "rate_alert": None, "unreachable_logged": set()}
+_ops_stop = threading.Event()
+_owner_wake = threading.Event()
+_owner_send_lock = threading.Lock()
+_owner_tls = threading.local()
+_inflight_lock = threading.Lock()
+_inflight = [0]
+_http_server = None
+_LEASE_ID = secrets.token_hex(8)
+_OWNER_LOG_SKIP = ("Failed to save state",)  # these have an alert of their own, in plainer words
+
+
+def _ops_file(name: str) -> str:
+    return os.path.join(os.path.dirname(STATE_FILE) or ".", name)
+
+
+def _ops_load() -> None:
+    """ops.json: the alert queue and the counters of earlier runs. Anything unreadable = start empty."""
+    try:
+        with open(_ops_file("ops.json"), "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except Exception:  # noqa: BLE001
+        data = {}
+    data = data if isinstance(data, dict) else {}
+    with _ops_lock:
+        _ops["alerts"] = {str(k): v for k, v in (data.get("alerts") or {}).items() if isinstance(v, str)} if isinstance(data.get("alerts"), dict) else {}
+        _ops["queue"] = [i for i in data.get("queue") or [] if isinstance(i, dict) and isinstance(i.get("text"), str)][-OWNER_QUEUE_MAX:] if isinstance(data.get("queue"), list) else []
+        _ops["results"] = {str(k): int(v) for k, v in (data.get("results") or {}).items() if isinstance(v, int)} if isinstance(data.get("results"), dict) else {}
+        _ops["starts"] = [s for s in data.get("starts") or [] if isinstance(s, str)][-20:] if isinstance(data.get("starts"), list) else []
+        for key in ("last_result", "hb_day"):
+            _ops[key] = data.get(key) if isinstance(data.get(key), str) else ""
+
+
+def _ops_save() -> bool:
+    """Never raises, never logs an ERROR (a full disk is reported by the state save)."""
+    if _ops_mem["superseded"]:
+        return False
+    try:
+        with _ops_lock:
+            text = json.dumps(_ops)
+        os.makedirs(os.path.dirname(STATE_FILE) or ".", exist_ok=True)
+        _atomic_write(_ops_file("ops.json"), text)
+        return True
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _owner_clean(text) -> str:
+    """One plain line: no phone number, no email address, no markup, not too long."""
+    line = " ".join(str(text or "").split())
+    line = _scrub_log(html.unescape(re.sub(r"<[^>]{0,80}>", "", line)))
+    return line[:OWNER_TEXT_MAX]
+
+
+def _owner_enqueue(key: str, line: str) -> bool:
+    now = _utcnow()
+    with _ops_lock:
+        last = _when(_ops["alerts"].get(key))
+        if last is not None and datetime.timedelta(0) <= now - last < OWNER_ALERT_EVERY:
+            return False
+        _ops["alerts"][key] = now.isoformat(timespec="seconds")
+        for old in [k for k, v in _ops["alerts"].items() if (_when(v) or now) < now - datetime.timedelta(days=3)]:
+            del _ops["alerts"][old]
+        _ops["queue"].append({"key": key, "text": line, "at": now.isoformat(timespec="seconds")})
+        del _ops["queue"][:-OWNER_QUEUE_MAX]
+    _ops_save()
+    _owner_wake.set()
+    return True
+
+
+def alert_owner(key, text) -> bool:
+    """One plain-English line for the owner (OWNER_ALERT_CHAT; nothing happens
+    when it is unset). The same key is sent at most once in 6 hours. The line
+    is put on a small durable queue (ops.json) and sent by the ops thread, so
+    this can be called from anywhere -- inside a save, inside a log call --
+    and never blocks, never raises. Phone numbers and email addresses are
+    taken out. True when it was queued."""
+    try:
+        if not OWNER_ALERT_CHATS:
+            return False
+        line = _owner_clean(text)
+        if not line:
+            return False
+        return _owner_enqueue(str(key or "alert")[:80], "⚠️ " + line)
+    except Exception:  # noqa: BLE001 -- an alert must never be the next problem
+        return False
+
+
+def owner_flush() -> int:
+    """Send what waits for the owner. Refused or unreachable: kept, tried
+    again with back-off for 24 hours. Returns how many lines went out."""
+    if not OWNER_ALERT_CHATS or _ops_mem["superseded"]:
+        return 0
+    if not _owner_send_lock.acquire(blocking=False):
+        return 0
+    sent, changed = 0, False
+    try:
+        now = _utcnow()
+        with _ops_lock:
+            items = list(_ops["queue"])
+        label = f"[{ENV_LABEL}] " if ENV_LABEL else ""
+        dead = False  # Telegram gave no answer at all: the rest waits for the next round (one failed call, not one per line)
+        for item in items:
+            made = _when(item.get("at")) or now
+            if now - made > OWNER_KEEP:
+                with _ops_lock:
+                    _ops["queue"][:] = [x for x in _ops["queue"] if x is not item]
+                changed = True
+                logger.warning("An alert for the owner could not be delivered for 24 hours; dropped")
+                continue
+            wait = _when(item.get("next"))
+            if dead or (wait is not None and now < wait):
+                continue
+            targets = [c for c in (item.get("to") or OWNER_ALERT_CHATS) if _is_chat_id(c)]
+            left = []
+            for chat in targets:
+                if dead:
+                    left.append(chat)
+                    continue
+                _owner_tls.sending = True
+                try:
+                    result = call("sendMessage", {"chat_id": chat, "text": label + item["text"], "disable_web_page_preview": True})
+                except Exception:  # noqa: BLE001
+                    result = {}
+                finally:
+                    _owner_tls.sending = False
+                if isinstance(result, dict) and result.get("ok"):
+                    continue
+                left.append(chat)
+                code = result.get("error_code") if isinstance(result, dict) else None
+                dead = not isinstance(result, dict) or "ok" not in result
+                if code in (400, 403) and chat not in _ops_mem["unreachable_logged"]:
+                    _ops_mem["unreachable_logged"].add(chat)
+                    logger.warning("The owner alert chat refuses messages (HTTP %s): has the owner pressed START in this bot, "
+                                   "or is the bot a member of that group?", code)
+            changed = True
+            if left:
+                item["to"], item["tries"] = left, int(item.get("tries") or 0) + 1
+                item["next"] = (now + datetime.timedelta(seconds=min(30 * 2 ** min(item["tries"], 8), 1800))).isoformat(timespec="seconds")
+            else:
+                with _ops_lock:
+                    _ops["queue"][:] = [x for x in _ops["queue"] if x is not item]
+            if len(left) < len(targets):
+                sent += 1
+    finally:
+        _owner_send_lock.release()
+    if changed:
+        _ops_save()
+    return sent
+
+
+class _OwnerLogHandler(logging.Handler):
+    """Every ERROR line (scrubbed, first line only, never a traceback) is
+    forwarded to the owner once per distinct message per 6 hours."""
+
+    def emit(self, record):
+        try:
+            if getattr(_owner_tls, "sending", False):
+                return  # the alert itself could not be sent: not an alert about that
+            line = _scrub_log(record.getMessage()).strip().splitlines()[0][:300] if record.getMessage().strip() else "(no text)"
+            if record.exc_info and record.exc_info[0] is not None:
+                line += f" ({record.exc_info[0].__name__})"
+            _ops_mem["last_error"] = (line, _utcnow())
+            if not OWNER_ALERT_CHATS or line.startswith(_OWNER_LOG_SKIP):
+                return
+            key = "log:" + hashlib.sha1(re.sub(r"\d+", "#", line).encode()).hexdigest()[:12]
+            now = time.monotonic()
+            with _ops_lock:
+                last = _when(_ops["alerts"].get(key))
+                if last is not None and datetime.timedelta(0) <= _utcnow() - last < OWNER_ALERT_EVERY:
+                    return
+                times = _ops_mem["log_times"] = [t for t in _ops_mem["log_times"] if now - t < 3600]
+                if len(times) >= OWNER_LOG_PER_HOUR:
+                    return
+                times.append(now)
+            alert_owner(key, "The bot logged an error: " + line)
+        except Exception:  # noqa: BLE001 -- logging must never fail
+            pass
+
+
+_owner_log_handler = _OwnerLogHandler(level=logging.ERROR)
+logging.getLogger().addHandler(_owner_log_handler)
+for _h in logging.getLogger().handlers:
+    _h.addFilter(_log_scrub)  # (also what other libraries log reaches every handler scrubbed)
+
+
+# ---- Telegram reachable? ---------------------------------------------------
+
+def _ops_note_call(result) -> None:
+    """After every Telegram call: an answer (even a refusal) means Telegram
+    is reachable; no answer or a 5xx starts the 'unreachable since' clock."""
+    try:
+        now = _utcnow()
+        code = result.get("error_code") if isinstance(result, dict) else None
+        if isinstance(result, dict) and "ok" in result and not (isinstance(code, int) and code >= 500):
+            _ops_mem["tg_ok"], _ops_mem["tg_fail"] = now, None
+        elif _ops_mem["tg_fail"] is None:
+            _ops_mem["tg_fail"] = now
+    except Exception:  # noqa: BLE001
+        pass
+
+
+_call_plain = call
+
+
+def call(method: str, payload: dict, timeout: int = 15) -> dict:  # noqa: F811 -- wraps the function of the same name above
+    result = _call_plain(method, payload, timeout)
+    _ops_note_call(result)
+    return result
+
+
+def _telegram_down(now=None) -> bool:
+    since = _ops_mem["tg_fail"]
+    return since is not None and (now or _utcnow()) - since > TELEGRAM_DOWN_AFTER
+
+
+# ---- one process owns the data folder --------------------------------------
+
+def lease_take() -> None:
+    """Start-up: this process is now the one that writes. A copy that was
+    started earlier sees the new lease and goes passive (lease_check)."""
+    started = _utcnow()
+    _ops_mem["started"] = _ops_mem["started"] or started
+    try:
+        try:
+            with open(_ops_file("bot.beat"), "r", encoding="utf-8") as f:
+                beat = json.load(f)
+            seen = _when(beat.get("at")) if isinstance(beat, dict) else None
+            if seen is not None and beat.get("id") != _LEASE_ID and datetime.timedelta(0) <= started - seen < datetime.timedelta(seconds=150):
+                logger.warning("Another copy of the bot was running on this data folder %d s ago; this newer copy takes over",
+                               int((started - seen).total_seconds()))
+        except Exception:  # noqa: BLE001
+            pass
+        os.makedirs(os.path.dirname(STATE_FILE) or ".", exist_ok=True)
+        _atomic_write(_ops_file("bot.lease"), json.dumps({"id": _LEASE_ID, "started": _ops_mem["started"].isoformat(), "pid": os.getpid()}))
+        _ops_mem["lease"] = True
+    except Exception as exc:  # noqa: BLE001 -- no lease = no protection, but the bot serves
+        logger.warning("The start-up lease could not be written (%s)", type(exc).__name__)
+
+
+def lease_check() -> bool:
+    """True while this process may write. False for good once a copy that
+    started LATER has taken the lease: this one stops its timers, stops
+    writing and answers 503, so Telegram and the flow try again and reach the
+    newer copy."""
+    if _ops_mem["superseded"]:
+        return False
+    if not _ops_mem["lease"]:
+        return True
+    try:
+        with open(_ops_file("bot.lease"), "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except Exception:  # noqa: BLE001 -- missing or unreadable: nobody took over
+        return True
+    if not isinstance(data, dict) or data.get("id") == _LEASE_ID:
+        return True
+    theirs, mine = _when(data.get("started")), _ops_mem["started"]
+    if theirs is not None and mine is not None and theirs < mine:
+        lease_take()  # an OLDER copy wrote after this one: the lease goes back to the newer process
+        return True
+    _ops_mem["superseded"] = True
+    logger.warning("A newer copy of the bot has started on the same data folder: this copy stops its timers and stops writing")
+    return False
+
+
+def _ops_passive() -> bool:
+    return _ops_mem["superseded"] or _ops_stop.is_set()
+
+
+def _lease_beat() -> None:
+    try:
+        if lease_check():
+            _atomic_write(_ops_file("bot.beat"), json.dumps({"id": _LEASE_ID, "at": _utcnow().isoformat(timespec="seconds")}))
+    except Exception:  # noqa: BLE001
+        pass
+
+
+# ---- saving: failures, a full disk, a superseded copy ----------------------
+
+def _ops_free_space() -> bool:
+    """The disk is full: old daily copies (all but the newest two) and left-over
+    temporary files are deleted. True when something was freed."""
+    freed = False
+    try:
+        for path in _backup_files()[:-2] + glob.glob(glob.escape(STATE_FILE) + "*.tmp"):
+            try:
+                os.unlink(path)
+                freed = True
+            except OSError:
+                pass
+    except Exception:  # noqa: BLE001
+        pass
+    return freed
+
+
+_write_state_plain = _write_state
+
+
+def _write_state() -> bool:  # noqa: F811 -- wraps the function of the same name above
+    """Caller holds _save_mutex. A superseded copy never writes. A failed
+    save frees space once and tries again; the owner is told the first time
+    it fails and when it works again."""
+    if not lease_check():
+        return False
+    ok = _write_state_plain()
+    if not ok and _ops_free_space():
+        ok = _write_state_plain()
+    try:
+        if ok and _ops_mem["save_failed"] is not None:
+            _ops_mem["save_failed"] = None
+            alert_owner("save-ok", "Saving the bot's data works again.")
+        elif not ok:
+            if _ops_mem["save_failed"] is None:
+                _ops_mem["save_failed"] = _utcnow()
+            alert_owner("save-failed", "The bot cannot save its data (disk full or the volume has a problem). It keeps working from "
+                        "memory, but everything since the last good save is lost if it restarts now. Do NOT redeploy; check the "
+                        "volume in Railway first.")
+    except Exception:  # noqa: BLE001
+        pass
+    return ok
+
+
+def _state_writable() -> bool:
+    """For /health: the last save worked and a small file can be written next to the state (checked at most once a minute)."""
+    if _ops_mem["save_failed"] is not None:
+        return False
+    now = time.monotonic()
+    cached = _ops_mem["probe"]
+    if cached is not None and now - cached[0] < 60 and cached[2] == STATE_FILE:
+        return cached[1]
+    try:
+        os.makedirs(os.path.dirname(STATE_FILE) or ".", exist_ok=True)
+        path = _ops_file(".health-probe")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write("ok")
+        ok = True
+    except Exception:  # noqa: BLE001
+        ok = False
+    _ops_mem["probe"] = (now, ok, STATE_FILE)
+    return ok
+
+
+# ---- is the state on a volume? daily copies --------------------------------
+
+def _volume_problem() -> str:
+    """'' when the data folder is on the host's volume (or this is not
+    Railway); else one plain sentence saying what is wrong."""
+    env = os.environ
+    on_railway = any(env.get(k) for k in ("RAILWAY_ENVIRONMENT", "RAILWAY_ENVIRONMENT_NAME", "RAILWAY_ENVIRONMENT_ID",
+                                          "RAILWAY_SERVICE_ID", "RAILWAY_PROJECT_ID"))
+    mount = (env.get("RAILWAY_VOLUME_MOUNT_PATH") or "").strip()
+    data = os.path.realpath(os.path.dirname(STATE_FILE) or ".")
+    if on_railway and not mount:
+        return "no volume is attached to this Railway service"
+    if mount:
+        root = os.path.realpath(mount)
+        if not (data == root or data.startswith(root.rstrip("/") + "/")):
+            return f"the data folder ({data}) is not inside the volume ({root}); set DATA_DIR to the volume's mount path"
+    return ""
+
+
+def _volume_check(log: bool = True) -> str:
+    problem = _volume_problem()
+    _ops_mem["volume"] = problem
+    if problem and log:
+        logger.warning("STATE IS NOT ON A VOLUME: %s. Everything volunteers saved will be lost at the next deploy or restart.", problem)
+    if problem:
+        alert_owner("no-volume", f"The bot's data is NOT on a volume: {problem}. It works now, but every sign-up, open form and swap "
+                    "will be lost at the next deploy or restart. Attach a volume in Railway (mount path = DATA_DIR) before anything else.")
+    return problem
+
+
+def _marker_users(marker) -> int:
+    n = marker.get("users") if isinstance(marker, dict) else 0
+    return n if isinstance(n, int) and not isinstance(n, bool) else 0
+
+
+def _marker_check(had_state: bool) -> None:
+    """A small file written on the first start in this folder. No marker and
+    no state = a disk the bot has never seen (ensure_webhook then asks
+    Telegram whether the bot ran before). A marker that remembers volunteers
+    next to a missing state file = the state was deleted."""
+    path = _ops_file(".vs-bot-volume")
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            marker = json.load(f)
+    except Exception:  # noqa: BLE001
+        marker = None
+    _ops_mem["fresh_disk"] = not isinstance(marker, dict) and not had_state
+    if isinstance(marker, dict) and not had_state and _marker_users(marker) > 0:
+        logger.warning("The saved state is missing although this folder held %d volunteer(s) before", _marker_users(marker))
+        alert_owner("state-empty", f"The bot started with NO saved data, but this data folder held {_marker_users(marker)} "
+                    "volunteer(s) before: the state file is gone. Volunteers will be asked to sign up again. Restore the newest "
+                    "daily copy (README_DEPLOY, 'Restore') before they do.")
+    _marker_write(marker.get("first") if isinstance(marker, dict) else None)
+
+
+def _marker_write(first=None) -> None:
+    try:
+        with _lock:
+            n = sum(1 for u in users.values() if isinstance(u, dict) and has_profile(u))
+        if first is None:
+            try:
+                with open(_ops_file(".vs-bot-volume"), "r", encoding="utf-8") as f:
+                    first = json.load(f).get("first")
+            except Exception:  # noqa: BLE001
+                first = None
+        _atomic_write(_ops_file(".vs-bot-volume"), json.dumps({"first": first or _utcnow().isoformat(timespec="seconds"), "users": n}))
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _ops_note_webhook_before(info) -> None:
+    """Called by ensure_webhook with what Telegram had BEFORE this start. The
+    webhook already pointed here while the disk is one the bot has never
+    written to: the bot ran before and its data did not come along."""
+    fresh, _ops_mem["fresh_disk"] = _ops_mem["fresh_disk"], False
+    if fresh and isinstance(info, dict) and info.get("url") and info.get("url") == _webhook_wanted():
+        logger.warning("Started with no saved state although the webhook was already registered for this address")
+        alert_owner("state-empty", "The bot started with NO saved data although it was already running at this address before. "
+                    "The volume is probably not attached, or DATA_DIR changed. Volunteers will be asked to sign up again; "
+                    "absences already sent are still on the schedule. Check the volume, then restore the newest daily copy "
+                    "(README_DEPLOY, 'Restore').")
+
+
+def _backup_files() -> list:
+    """The daily copies, oldest first."""
+    return sorted(p for p in glob.glob(glob.escape(STATE_FILE) + BACKUP_SUFFIX + "*")
+                  if re.fullmatch(r"\d{8}", p.rsplit(BACKUP_SUFFIX, 1)[-1]))
+
+
+def backup_state() -> "str | None":
+    """users.json.bak-YYYYMMDD (New York date): one copy per day of the file
+    AS IT IS ON DISK, written atomically on the same volume; the newest 7 are
+    kept. A file that is empty, unreadable or holds no volunteer is never
+    copied (it must not push a good copy out). Returns the new copy's path."""
+    if not lease_check():
+        return None
+    path = STATE_FILE + BACKUP_SUFFIX + _coord_local(_utcnow()).strftime("%Y%m%d")
+    made = None
+    try:
+        if not os.path.exists(path):
+            try:
+                with open(STATE_FILE, "rb") as f:
+                    raw = f.read()
+            except FileNotFoundError:
+                raw = b""
+            if raw and any(str(k).lstrip("-").isdigit() for k in _parse_state(raw)):
+                tmp = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"
+                try:
+                    with open(tmp, "wb") as f:
+                        f.write(raw)
+                        f.flush()
+                        os.fsync(f.fileno())
+                    os.replace(tmp, path)
+                except BaseException:
+                    try:
+                        os.unlink(tmp)
+                    except OSError:
+                        pass
+                    raise
+                made = path
+        for old in _backup_files()[:-BACKUP_KEEP]:
+            try:
+                os.unlink(old)
+            except OSError:
+                pass
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("The daily copy of the state could not be written (%s)", type(exc).__name__)
+        alert_owner("backup-failed", "Today's safety copy of the bot's data could not be written "
+                    f"({type(exc).__name__}). Check the free space on the volume.")
+    return made
+
+
+def _send_document(chat, filename: str, raw: bytes, caption: str = "") -> bool:
+    """sendDocument (multipart/form-data, the standard library only)."""
+    boundary = "----vsbot" + secrets.token_hex(12)
+    parts = []
+    for name, value in (("chat_id", str(chat)), ("caption", caption)):
+        if value:
+            parts.append(f'--{boundary}\r\nContent-Disposition: form-data; name="{name}"\r\n\r\n{value}\r\n'.encode())
+    parts.append(f'--{boundary}\r\nContent-Disposition: form-data; name="document"; filename="{filename}"\r\n'
+                 "Content-Type: application/json\r\n\r\n".encode() + raw + b"\r\n")
+    parts.append(f"--{boundary}--\r\n".encode())
+    req = urllib.request.Request(f"{API}/sendDocument", data=b"".join(parts),
+                                 headers={"Content-Type": f"multipart/form-data; boundary={boundary}"})
+    try:
+        with urllib.request.urlopen(req, timeout=60) as resp:
+            return bool(json.loads(resp.read().decode()).get("ok"))
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("sendDocument failed (%s)", type(exc).__name__)
+        return False
+
+
+# ---- what the owner is shown ------------------------------------------------
+
+def _ago(delta) -> str:
+    minutes = max(int(delta.total_seconds() // 60), 0)
+    if minutes < 60:
+        return f"{minutes} min"
+    if minutes < 48 * 60:
+        return f"{minutes // 60} h {minutes % 60} min"
+    return f"{minutes // 1440} days"
+
+
+def _ops_forms(now=None) -> dict:
+    """Forms shown to a volunteer for which no result has come (the bot
+    cannot know whether Submit was pressed). 'claimed': the volunteer said
+    'Yes, I pressed Submit' (written by the form clock when that build is in;
+    absent = 0)."""
+    now = now or _utcnow()
+    waiting, claimed = [], []
+    with _req_lock:
+        for u in list(users.values()):
+            for r in (u.get("requests") or []) if isinstance(u, dict) else []:
+                if not isinstance(r, dict) or r.get("status") not in ("opened", "claimed") or r.get("rid") or r.get("gone"):
+                    continue
+                if not r.get("form_url"):
+                    continue
+                made = _created(r)
+                fc = r.get("fc") if isinstance(r.get("fc"), dict) else {}  # the form clock's own notes (r5 vol)
+                when_said = r.get("claimed_at") or fc.get("claimed")
+                said = r.get("status") == "claimed" or bool(when_said) or any(r.get(k) for k in ("claimed", "submit_claimed"))
+                at = _when(when_said) if isinstance(when_said, str) else None
+                if made is None or not datetime.timedelta(0) <= now - made <= FLOW_SILENT_WINDOW:
+                    continue
+                waiting.append(made)
+                if said:
+                    claimed.append(at or made)
+    return {"waiting": sorted(waiting), "claimed": sorted(claimed)}
+
+
+def _ops_counts() -> dict:
+    with _req_lock:
+        people = [u for u in users.values() if isinstance(u, dict)]
+        signed = sum(1 for u in people if has_profile(u))
+        swaps = sum(1 for u in people for rec in (u.get("approvals") or {}).values()
+                    if isinstance(rec, dict) and (rec.get("status") == "pending"
+                                                  or any((rec.get(s) or {}).get("state") == "open" for s in ("todo", "undo") if isinstance(rec.get(s), dict))))
+        queue = len(_group_pending) + len(_group_outbox)
+    return {"users": signed, "swaps": swaps, "queue": queue}
+
+
+def _ops_note_result(n: int = 1) -> None:
+    """A flow result reached the bot (whether or not it matched somebody)."""
+    try:
+        now = _utcnow()
+        day = _coord_local(now).date().isoformat()
+        with _ops_lock:
+            _ops["last_result"] = now.isoformat(timespec="seconds")
+            _ops["results"][day] = int(_ops["results"].get(day) or 0) + max(int(n), 1)
+            for old in sorted(_ops["results"])[:-10]:
+                del _ops["results"][old]
+        _ops_save()
+    except Exception:  # noqa: BLE001
+        pass
+
+
+_apply_results_plain = apply_results
+
+
+def apply_results(items) -> int:  # noqa: F811 -- wraps the function of the same name above
+    with _busy():
+        _ops_note_result(1 if isinstance(items, dict) else len(items or []) or 1)
+        return _apply_results_plain(items)
+
+
+def _ops_problems(now=None) -> list:
+    """Short phrases for the heartbeat and /status: what is wrong right now."""
+    now = now or _utcnow()
+    out = []
+    if _ops_mem["volume"]:
+        out.append("data is NOT on a volume")
+    if _ops_mem["save_failed"] is not None:
+        out.append("saving fails since " + _coord_local(_ops_mem["save_failed"]).strftime("%H:%M"))
+    if _ops_mem["recovery"]:
+        out.append(_ops_mem["recovery"])
+    if _telegram_down(now):
+        out.append("Telegram unreachable")
+    if _ops_mem["webhook"] and _ops_mem["webhook"] != "ok":
+        out.append("webhook: " + _ops_mem["webhook"])
+    if FLOW_RESULT_RSS and not FLOW_RESULT_SECRET:
+        out.append("result address has no secret")
+    return out
+
+
+def heartbeat_line(now=None) -> str:
+    now = now or _utcnow()
+    yesterday = (_coord_local(now).date() - datetime.timedelta(days=1)).isoformat()
+    with _ops_lock:
+        results = int(_ops["results"].get(yesterday) or 0)
+    forms, counts, problems = _ops_forms(now), _ops_counts(), _ops_problems(now)
+    head = "✅ Bot OK" if not problems else "⚠️ Bot is running, but: " + "; ".join(problems)
+    return (f"{head} · {results} result{'s' if results != 1 else ''} yesterday · {len(forms['waiting'])} waiting · "
+            f"queue {counts['queue']} · {counts['users']} volunteers · build {BUILD_ID}")
+
+
+def status_text() -> str:
+    now = _utcnow()
+    forms, counts, problems = _ops_forms(now), _ops_counts(), _ops_problems(now)
+    started = _ops_mem["started"] or now
+    with _ops_lock:
+        last = _when(_ops["last_result"])
+        owner_q = len(_ops["queue"])
+    err = _ops_mem["last_error"]
+    info = call("getWebhookInfo", {}) if BOT_TOKEN else {}
+    hook = info.get("result") if isinstance(info, dict) and isinstance(info.get("result"), dict) else None
+    if hook is None:
+        hook_line = "could not ask Telegram"
+    else:
+        bits = ["address OK" if hook.get("url") == _webhook_wanted() else "ADDRESS IS NOT THIS BOT",
+                f"{int(hook.get('pending_update_count') or 0)} waiting"]
+        if hook.get("last_error_message"):
+            when = datetime.datetime.fromtimestamp(int(hook.get("last_error_date") or 0), datetime.timezone.utc)
+            bits.append(f"last error {_ago(now - when)} ago: {_owner_clean(hook['last_error_message'])[:100]}")
+        else:
+            bits.append("no errors")
+        hook_line = ", ".join(bits)
+    copies = _backup_files()
+    lines = [
+        "Bot status" + (" — " + "; ".join(problems) if problems else " — OK"),
+        f"Up {_ago(now - started)} · build {BUILD_ID} · Python {sys.version.split()[0]}",
+        f"Volunteers signed up: {counts['users']}",
+        f"Forms waiting for a result (last 6 h): {len(forms['waiting'])}"
+        + (f", oldest {_ago(now - forms['waiting'][0])}" if forms["waiting"] else "")
+        + (f"; {len(forms['claimed'])} say they pressed Submit" if forms["claimed"] else ""),
+        f"Open swaps: {counts['swaps']}",
+        f"Messages waiting to be sent: {counts['queue']}" + (f" (+{owner_q} for you)" if owner_q else ""),
+        "Last form result: " + (f"{_ago(now - last)} ago ({_coord_local(last).strftime('%b %d %H:%M')} New York)" if last else "none recorded yet"),
+        "Last error: " + (f"{_ago(now - err[1])} ago: {err[0][:200]}" if err else "none since this start"),
+        "Webhook: " + hook_line,
+        "Data: " + ("NOT SAVING" if _ops_mem["save_failed"] is not None else "saved OK") + " · "
+        + ("NOT on a volume" if _ops_mem["volume"] else "volume OK") + " · "
+        + (f"newest daily copy {copies[-1].rsplit(BACKUP_SUFFIX, 1)[-1]}" if copies else "no daily copy yet"),
+    ]
+    return _scrub_log("\n".join(lines))
+
+
+def health_report() -> "tuple[int, bytes]":
+    """GET /health: no secrets, nothing personal. 503 when the state cannot
+    be written, when Telegram has been unreachable for more than 5 minutes,
+    or when this copy has been superseded / is shutting down."""
+    now = _utcnow()
+    writable = _state_writable()
+    down = _telegram_down(now)
+    with _ops_lock:
+        last = _when(_ops["last_result"])
+        owner_q = len(_ops["queue"])
+    ok = writable and not down and not _ops_passive()
+    body = {
+        "ok": ok,
+        "build": BUILD_ID,
+        "uptime_s": int((now - (_ops_mem["started"] or now)).total_seconds()),
+        "telegram_ok_age_s": int((now - _ops_mem["tg_ok"]).total_seconds()) if _ops_mem["tg_ok"] else None,
+        "telegram_unreachable": down,
+        "queue": _ops_counts()["queue"] + owner_q,
+        "state_writable": writable,
+        "volume_ok": not _ops_mem["volume"],
+        "last_result_age_s": int((now - last).total_seconds()) if last else None,
+        "forms_waiting": len(_ops_forms(now)["waiting"]),
+        "passive": _ops_passive(),
+    }
+    return (200 if ok else 503), (json.dumps(body) + "\n").encode()
+
+
+# ---- watchdogs ---------------------------------------------------------------
+
+def _watch_flow(now) -> bool:
+    """The only sign the bot can have that Power Automate stopped: forms wait
+    and NO result at all arrives."""
+    forms = _ops_forms(now)
+    with _ops_lock:
+        last = _when(_ops["last_result"])
+    old = [t for t in forms["waiting"] if now - t > FLOW_SILENT_AFTER and (last is None or last < t)]
+    said = [t for t in forms["claimed"] if last is None or last < t]
+    if not old and len(said) < 2:
+        return False
+    since = _coord_local(last).strftime("%b %d %H:%M") + " New York" if last else "this build started counting"
+    n = max(len(old), len(said))
+    return alert_owner(
+        "flow-silent",
+        f"{n} form{'s have' if n != 1 else ' has'} been waiting for a result"
+        + (f" for more than {int(FLOW_SILENT_AFTER.total_seconds() // 60)} minutes" if old else "")
+        + (f" ({len(said)} volunteer{'s say they' if len(said) != 1 else ' says they'} pressed Submit)" if said else "")
+        + f", and no form result at all has reached the bot since {since}. If the form was really submitted, the Power Automate "
+        "flow is stopped or cannot reach the bot: open the flow's run history now. (If nobody pressed Submit, nothing is wrong.)")
+
+
+def _watch_queue(now) -> list:
+    """Messages that have waited more than 15 minutes; a group that refuses posts."""
+    stuck, group_bad, raised = [], False, []
+    quiet = _quiet_hours(now)
+    with _req_lock:
+        items = list(_group_pending)
+    for item in items:
+        made = _when(item.get("at"))
+        chat = item.get("chat")
+        if made is None:
+            continue
+        is_group = _is_chat_id(chat) and chat < 0
+        if is_group and (item.get("blocked") or (int(item.get("tries") or 0) >= 3 and now - made > datetime.timedelta(minutes=5))):
+            group_bad = True
+        if item.get("blocked") or (item.get("quiet") and quiet):
+            continue  # a volunteer who blocked the bot; a reminder that waits for the morning
+        if now - made > QUEUE_STUCK_AFTER:
+            stuck.append(made)
+    if group_bad and alert_owner("group-unreachable", "The bot cannot post in the coordinators' group: Telegram refuses its messages. "
+                                 "Check that the bot is still a member (and an admin) of the group and that the group was not "
+                                 "replaced by a new one. Swaps are kept and posted when it works again."):
+        raised.append("group-unreachable")
+    if stuck and alert_owner("queue-stuck", f"{len(stuck)} message{'s have' if len(stuck) != 1 else ' has'} been waiting to be sent for "
+                             f"more than 15 minutes (the oldest for {_ago(now - min(stuck))}). Telegram is refusing them or cannot be "
+                             "reached. They are kept and tried again."):
+        raised.append("queue-stuck")
+    return raised
+
+
+def _watch_groups() -> bool:
+    """Hourly: can the bot still see each coordinators' group?"""
+    bad = False
+    for group in sorted({g for g in SWAP_APPROVAL_CHATS.values() if _is_chat_id(g)}):
+        result = call("getChat", {"chat_id": group})
+        if isinstance(result, dict) and result.get("ok") is False and result.get("error_code") in (400, 403):
+            bad = True
+    if bad:
+        return alert_owner("group-unreachable", "The bot cannot see the coordinators' group any more (it was removed, or the group "
+                           "was replaced by a new one with a new id). Swaps cannot be posted until this is fixed: add the bot "
+                           "again, or put the new group id in SWAP_APPROVAL_CHAT.")
+    return False
+
+
+def webhook_check() -> list:
+    """Hourly: what does Telegram say about delivering to this bot? A wrong
+    address, a delivery error since this start, or more than 20 updates
+    waiting: the owner is told and the webhook is registered again (pending
+    updates are kept)."""
+    wanted = _webhook_wanted()
+    if not wanted:
+        return []
+    answer = call("getWebhookInfo", {})
+    info = answer.get("result") if isinstance(answer, dict) else None
+    if not isinstance(info, dict):
+        return ["no-answer"]
+    now, problems = _utcnow(), []
+    pending = info.get("pending_update_count") if isinstance(info.get("pending_update_count"), int) else 0
+    if info.get("url") != wanted:
+        problems.append("moved")
+        alert_owner("webhook-moved", "Telegram was sending this bot's messages to a different address"
+                    + (" (no address at all)" if not info.get("url") else "")
+                    + ": another copy of the bot was probably started with the same token (a test run, a second Railway service, "
+                    "a pull-request environment). I have pointed Telegram back here. If this repeats, find and stop the other copy.")
+    err_at = info.get("last_error_date")
+    started = _ops_mem["started"]
+    if isinstance(err_at, int) and info.get("last_error_message"):
+        when = datetime.datetime.fromtimestamp(err_at, datetime.timezone.utc)
+        if now - when < datetime.timedelta(hours=1) and (started is None or when > started + datetime.timedelta(seconds=60)):
+            problems.append("error")
+            alert_owner("webhook-error", f"Telegram could not deliver messages to the bot {_ago(now - when)} ago "
+                        f"(\"{_owner_clean(info['last_error_message'])[:120]}\"). {pending} waiting. Volunteers' taps may have been "
+                        "answered late. If this keeps coming, look at the Railway deployment.")
+    if pending > WEBHOOK_PENDING_MAX:
+        problems.append("backlog")
+        alert_owner("webhook-backlog", f"{pending} messages from volunteers are waiting at Telegram and not reaching the bot. "
+                    "The bot may be overloaded, asleep or restarting. Look at the Railway deployment.")
+    allowed = info.get("allowed_updates")
+    if not problems and (sorted(allowed or []) != sorted(WEBHOOK_UPDATES)
+                         or info.get("max_connections") not in (None, WEBHOOK_MAX_CONNECTIONS)):
+        problems.append("settings")
+    if problems:
+        set_webhook()
+    _ops_mem["webhook"] = "ok" if not [p for p in problems if p != "settings"] else ", ".join(p for p in problems if p != "settings")
+    return problems
+
+
+def ops_tick() -> list:
+    """Once a minute. Everything is decided from the bot's clock and the
+    saved state, so it carries on after a restart. Returns what it did (for
+    the log and the tests). Never raises."""
+    did = []
+    if not lease_check():
+        return did
+    now = _utcnow()
+    local = _coord_local(now)
+    today = local.date().isoformat()
+
+    def step(name, fn):
+        try:
+            if fn():
+                did.append(name)
+        except Exception:  # noqa: BLE001 -- one check must not stop the others
+            logger.exception("Ops check failed: %s", name)
+
+    step("beat", lambda: _lease_beat())
+    if BOT_TOKEN and (_ops_mem["tg_ok"] is None or now - _ops_mem["tg_ok"] > TELEGRAM_PING_AFTER):
+        step("ping", lambda: bool(call("getMe", {})))  # keeps "Telegram reachable?" fresh when nobody writes
+    if _telegram_down(now):
+        # (cannot be delivered until Telegram answers again: it then says how long it was)
+        step("telegram-down", lambda: alert_owner("telegram-down", "The bot could not reach Telegram for more than 5 minutes "
+                                                  f"(since {_coord_local(_ops_mem['tg_fail']).strftime('%H:%M')} New York). "
+                                                  "Messages were kept and are sent now that it works again."))
+    step("flow-silent", lambda: _watch_flow(now))
+    step("queue", lambda: _watch_queue(now))
+    step("volume", lambda: bool(_volume_check(log=False)))  # (said again every 6 hours for as long as it is true)
+    step("disk-low", lambda: shutil.disk_usage(os.path.dirname(STATE_FILE) or ".").free < DISK_FREE_MIN and alert_owner(
+        "disk-low", "The volume with the bot's data is almost full (less than 10 MB free). Saving will start to fail. "
+        "Make the volume bigger in Railway."))
+    if _ops_mem["hourly"] is None:
+        _ops_mem["hourly"] = now - datetime.timedelta(minutes=55)  # first look 5 minutes after the start
+    if now - _ops_mem["hourly"] >= datetime.timedelta(hours=1):
+        _ops_mem["hourly"] = now
+        if BOT_TOKEN:
+            step("webhook", lambda: bool(webhook_check()))
+            step("groups", _watch_groups)
+    with _ops_lock:
+        new_day = _ops.get("day") != today
+        _ops["day"] = today
+    if new_day:
+        step("backup", lambda: bool(backup_state()))
+        _marker_write()
+    if (local.hour, local.minute) >= HEARTBEAT_AT:
+        with _ops_lock:
+            due = _ops.get("hb_day") != today
+            _ops["hb_day"] = today
+        if due:
+            if FLOW_RESULT_RSS and not FLOW_RESULT_SECRET and ENV_LABEL.strip().upper() != "UAT":
+                step("no-secret", lambda: alert_owner(
+                    f"no-result-secret:{today}", "FLOW_RESULT_SECRET is not set: anyone who knows the bot's address can tell a "
+                    "volunteer \"you're marked off\" when the schedule says otherwise. Set FLOW_RESULT_SECRET in Railway and add "
+                    "&k=<the secret> to the address in the flow (README_DEPLOY, step 'Result secret')."))
+            if OWNER_ALERT_CHATS:
+                step("heartbeat", lambda: _owner_enqueue(f"heartbeat:{today}", heartbeat_line(now)))
+            _ops_save()
+    step("owner-flush", lambda: owner_flush() > 0)
+    return did
+
+
+def ops_loop() -> None:
+    last = time.monotonic() - OPS_TICK_SECONDS + 20  # the first minute check 20 s after the start
+    while not _ops_stop.is_set():
+        _owner_wake.wait(OPS_FAST_SECONDS)
+        _owner_wake.clear()
+        if _ops_stop.is_set():
+            return
+        try:
+            if not lease_check():
+                continue
+            owner_flush()
+            if time.monotonic() - last >= OPS_TICK_SECONDS:
+                last = time.monotonic()
+                ops_tick()
+        except Exception:  # noqa: BLE001 -- the safety net must not fall down itself
+            logger.exception("The ops check loop failed")
+
+
+# ---- timers of a superseded copy stop ---------------------------------------
+
+_coord_tick_plain = coord_tick
+
+
+def coord_tick() -> bool:  # noqa: F811 -- wraps the function of the same name above
+    return _coord_tick_plain() if lease_check() and not _ops_stop.is_set() else False
+
+
+_outbox_due_plain = _outbox_due
+
+
+def _outbox_due(now=None) -> bool:  # noqa: F811 -- wraps the function of the same name above
+    return _outbox_due_plain(now) if lease_check() and not _ops_stop.is_set() else False
+
+
+# ---- owner commands (only in OWNER_ALERT_CHAT) ---------------------------------
+
+def _owner_reply(chat, text: str) -> None:
+    _owner_tls.sending = True
+    try:
+        call("sendMessage", {"chat_id": chat, "text": (f"[{ENV_LABEL}] " if ENV_LABEL else "") + text, "disable_web_page_preview": True})
+    finally:
+        _owner_tls.sending = False
+
+
+def _owner_command(update) -> bool:
+    """/status, /backup and /chatid typed in the owner's alert chat -- and
+    nowhere else (in any other chat they are handled as before: nothing new
+    is ever said to a volunteer). True = handled here."""
+    msg = update.get("message") if isinstance(update, dict) else None
+    chat = msg.get("chat") if isinstance(msg, dict) else None
+    text = msg.get("text") if isinstance(msg, dict) else None
+    if not isinstance(chat, dict) or not _is_chat_id(chat.get("id")) or not isinstance(text, str) or not text.startswith("/"):
+        return False
+    chat_id = chat["id"]
+    cmd = text.split()[0].split("@")[0].lower()
+    if cmd not in ("/status", "/backup", "/chatid") or chat_id not in OWNER_ALERT_CHATS:
+        return False
+    if _update_repeat(update):
+        return True
+    if cmd == "/chatid":
+        _owner_reply(chat_id, f"This chat's id: {chat_id} (the bot's alerts come here)")
+    elif cmd == "/status":
+        _owner_reply(chat_id, status_text())
+    elif not OWNER_BACKUP_TO_CHAT:
+        _owner_reply(chat_id, "Sending the data file into a chat is switched off, because the file holds every volunteer's phone "
+                     "number. Daily copies are kept on the volume (7 days). To allow /backup here, set OWNER_BACKUP_TO_CHAT=1.")
+    else:
+        flush_state()
+        try:
+            with open(STATE_FILE, "rb") as f:
+                raw = f.read()
+        except OSError:
+            raw = b""
+        name = f"users-{_coord_local(_utcnow()).strftime('%Y%m%d-%H%M')}.json"
+        if not raw or not _send_document(chat_id, name, raw, "Bot data. Contains phone numbers: keep it private, delete it from this chat when stored."):
+            _owner_reply(chat_id, "The data file could not be sent (see the log). The daily copies on the volume are not affected.")
+    return True
+
+
+_process_update_plain = process_update
+
+
+def process_update(update: dict):  # noqa: F811 -- wraps the function of the same name above
+    try:
+        if _owner_command(update):
+            return None
+    except Exception:  # noqa: BLE001
+        logger.exception("An owner command failed")
+    return _process_update_plain(update)
+
+
+# ---- shutdown: finish what is in flight, then save ----------------------------
+
+class _busy:
+    """Counts work that must not be cut off by a redeploy (an update being
+    handled, a flow result being applied)."""
+
+    def __enter__(self):
+        with _inflight_lock:
+            _inflight[0] += 1
+
+    def __exit__(self, *exc):
+        with _inflight_lock:
+            _inflight[0] -= 1
+        return False
+
+
+_run_update_plain = _run_update
+
+
+def _run_update(update) -> None:  # noqa: F811 -- wraps the function of the same name above
+    with _busy():
+        _run_update_plain(update)
+
+
+def _ops_force_exit() -> None:
+    try:
+        save_users(sync=False)
+    finally:
+        os._exit(0)
+
+
+def _ops_begin_stop() -> bool:
+    """SIGTERM. With the HTTP server running: stop accepting (Telegram and
+    the flow try again and reach the next deployment), and let main() finish
+    the work in flight and save -- all within 10 seconds. False when there is
+    no server yet (the caller saves and exits as before)."""
+    server = _http_server
+    if server is None:
+        return False
+    if not _ops_stop.is_set():
+        _ops_stop.set()
+        _owner_wake.set()
+        threading.Thread(target=server.shutdown, daemon=True, name="http-stop").start()
+        timer = threading.Timer(SHUTDOWN_HARD_SECONDS, _ops_force_exit)
+        timer.daemon = True
+        timer.start()
+    return True
+
+
+def ops_shutdown() -> None:
+    """After serve_forever returned: wait (at most SHUTDOWN_WAIT_SECONDS)
+    for running handlers, then write everything to disk."""
+    deadline = time.monotonic() + SHUTDOWN_WAIT_SECONDS
+    while time.monotonic() < deadline:
+        with _inflight_lock:
+            if _inflight[0] <= 0:
+                break
+        time.sleep(0.05)
+    with _inflight_lock:
+        left = _inflight[0]
+    flush_state()
+    logger.info("Stopped: state saved%s", f"; {left} update(s) were still being handled" if left > 0 else "")
+
+
+def _on_sigterm(signum, frame) -> None:  # noqa: F811 -- replaces the function of the same name above
+    if _ops_begin_stop():
+        return
+    flush_state()
+    raise SystemExit(0)
+
+
+# ---- start-up -------------------------------------------------------------------
+
+_load_users_plain = load_users
+
+
+def load_users() -> None:  # noqa: F811 -- wraps the function of the same name above
+    """As before; afterwards the owner is told when the saved state could
+    not be read as it was (a damaged file, or the recovery file was used)."""
+    def trouble():
+        return set(glob.glob(glob.escape(STATE_FILE) + ".bad-*")) | set(glob.glob(glob.escape(STATE_FILE) + RECOVERY_SUFFIX + ".used-*"))
+    try:
+        before = trouble()
+    except Exception:  # noqa: BLE001
+        before = set()
+    _load_users_plain()
+    try:
+        new = trouble() - before
+        if _state_frozen or new:
+            _ops_mem["recovery"] = "the saved state was damaged at the last start"
+            alert_owner("state-recovery", "The bot's saved data could not be read as it was when the bot started"
+                        + (" and the file could not be set aside, so saves go to a recovery file" if _state_frozen else "")
+                        + f". It is running with what could be recovered ({len(users)} volunteer record(s)). Compare with the newest "
+                        "daily copy before more is lost (README_DEPLOY, 'Restore').")
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def ops_start() -> None:
+    """Called once by main() after the state is loaded."""
+    had_state = os.path.exists(STATE_FILE)
+    _ops_mem["started"] = _utcnow()
+    _ops_load()
+    lease_take()
+    if not OWNER_ALERT_CHATS:
+        logger.warning("OWNER_ALERT_CHAT is not set: NOBODY will be told when the bot, the flow, the group or the storage stops working")
+    _volume_check()
+    _marker_check(had_state)
+    backup_state()  # the file as the previous run left it, before this build writes anything
+    now = _utcnow()
+    with _ops_lock:
+        _ops["starts"] = [s for s in _ops["starts"] if (_when(s) or now) > now - datetime.timedelta(minutes=10)] + [now.isoformat(timespec="seconds")]
+        starts = len(_ops["starts"])
+    if starts >= 3:
+        alert_owner("restart-loop", f"The bot has started {starts} times in the last 10 minutes: it is probably crashing and being "
+                    "restarted. Look at the Railway deployment log.")
+    with _lock:
+        n = sum(1 for u in users.values() if isinstance(u, dict) and has_profile(u))
+    if OWNER_ALERT_CHATS:
+        _owner_enqueue(f"started:{BUILD_ID}", f"ℹ️ Bot started · build {BUILD_ID} · {n} volunteers loaded · Python {sys.version.split()[0]}")
+    _ops_save()
+    logger.info("Build %s, Python %s, %d volunteer(s), data folder %s", BUILD_ID, sys.version.split()[0], n, os.path.dirname(STATE_FILE))
+    threading.Thread(target=ops_loop, daemon=True, name="ops").start()
 
 
 # --------------------------------------------------------------------------
@@ -9133,10 +13410,13 @@ class Handler(BaseHTTPRequestHandler):
         if not (FLOW_RESULT_RSS and path == RSS_PATH):
             return False
         try:
-            k = (urllib.parse.parse_qs(query, keep_blank_values=True).get("k") or [""])[0].strip()
+            asked = urllib.parse.parse_qs(query, keep_blank_values=True)
+            k = (asked.get("k") or [""])[0].strip()
+            who = _digits((asked.get("phone4") or asked.get("phone") or [""])[0])[-4:]
         except Exception:  # noqa: BLE001
-            k = ""
-        if not _secret_ok(k) and not _rate_ok(self._client_ip()):
+            k = who = ""
+        if not _secret_ok(k) and not _rate_ok(self._client_ip(), who):
+            _rate_refused()
             self._send_feed(429, rss_body(None), head, (("Retry-After", str(int(RESULT_RATE_WINDOW))),))
             return True
         try:
@@ -9181,12 +13461,35 @@ class Handler(BaseHTTPRequestHandler):
             return
         super().send_error(code, message, explain)
 
+    def _health(self, head: bool) -> bool:
+        """GET or HEAD /health (r5 ops). Also: a copy that was superseded or
+        is shutting down answers 503 to everything, so the caller tries again
+        and reaches the copy that is in charge."""
+        path = self.path.split("?", 1)[0]
+        if path != HEALTH_PATH and not _ops_passive():
+            return False
+        code, body = health_report() if path == HEALTH_PATH else (503, b"restarting, try again\n")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json" if path == HEALTH_PATH else "text/plain")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        if code == 503 and path != HEALTH_PATH:
+            self.send_header("Retry-After", "5")
+        self.end_headers()
+        if not head:
+            self.wfile.write(body)
+        return True
+
     def do_GET(self):
+        if self._health(head=False):
+            return
         if self._rss(head=False):
             return
         self._send(200, b"vs-absence-bot-v2 is awake\n")
 
     def do_HEAD(self):
+        if self._health(head=True):
+            return
         if self._rss(head=True):
             return
         # Any other HEAD: same as before this method existed.
@@ -9221,6 +13524,9 @@ class Handler(BaseHTTPRequestHandler):
         return body
 
     def do_POST(self):
+        if _ops_passive():  # r5 ops: superseded or shutting down -- Telegram / the flow try again
+            self._refuse(503, b"restarting, try again\n")
+            return
         # Path and secrets first; a body is only read for a caller that may send one.
         if FLOW_RESULT_SECRET and self.path.split("?", 1)[0] == RESULT_PATH:
             secret = self.headers.get("X-VS-Secret")
@@ -9262,6 +13568,7 @@ def main():
         raise RuntimeError("BOT_TOKEN environment variable is not set.")
     load_users()
     startup_warnings()
+    ops_start()  # r5 ops: lease, volume check, daily copy, the owner's alerts and the minute check
     atexit.register(flush_state)
     try:
         signal.signal(signal.SIGTERM, _on_sigterm)  # the host stops the container with SIGTERM
@@ -9273,9 +13580,14 @@ def main():
         threading.Thread(target=feed_loop, daemon=True).start()
     if SWAP_ENABLED:
         threading.Thread(target=coord_loop, daemon=True).start()  # reminders for the coordinators' group
-    server = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
+    threading.Thread(target=outbox_loop, daemon=True).start()  # retries of messages Telegram refused
+    threading.Thread(target=form_loop, daemon=True).start()  # r5 vol: the form clock (also with swaps switched off)
+    threading.Thread(target=ensure_commands, daemon=True).start()  # r5 vol: the "/" menu shows what the bot handles
+    global _http_server
+    server = _http_server = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
     logger.info("VS Absence bot v2 listening on port %s (webhook path %s)", PORT, URL_PATH)
     server.serve_forever()
+    ops_shutdown()  # r5 ops: SIGTERM stopped the server -- finish what is in flight, save, leave
 
 
 if __name__ == "__main__":

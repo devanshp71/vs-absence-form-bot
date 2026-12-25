@@ -197,16 +197,28 @@ GU = {
         "✏️ ના, ફરીથી લખું",
     "One quick thing first -- we only have your first name (<b>{first}</b>) on file. What's your <b>last name</b>?":
         "પહેલાં એક નાની વાત: અમારી પાસે ફક્ત તમારું નામ (<b>{first}</b>) છે. તમારી <b>અટક</b> શું છે?",
+    "Menu":
+        "મેનુ",
+    "Start / show the menu":
+        "શરૂ કરો / મેનુ બતાવો",
+    "Language / ભાષા":
+        "ભાષા / Language",
+    "What is waiting for a coordinator":
+        "What is waiting for a coordinator",
     "🏠 Menu":
         "🏠 મેનુ",
     "Please type it in English letters, as on the schedule.":
         "શેડ્યૂલમાં છે તેમ, English અક્ષરોમાં લખો.",
+    "OK.":
+        "ભલે.",
     "📱 Share my phone number":
         "📱 મારો ફોન નંબર મોકલો",
     "{from_day} to {to_day}":
         "{from_day} થી {to_day}",
-    "Jai Swaminarayan! 🙏\nTap the button below to share your phone number.":
-        "જય સ્વામિનારાયણ 🙏\nતમારો ફોન નંબર આપવા નીચેનું બટન દબાવો.",
+    "{from_day} – {to_day}":
+        "{from_day} – {to_day}",
+    "Jai Swaminarayan! 🙏\nTap the button below to share your phone number, or type your 10-digit number.":
+        "જય સ્વામિનારાયણ 🙏\nતમારો ફોન નંબર આપવા નીચેનું બટન દબાવો, અથવા તમારો 10 આંકડાનો નંબર લખો.",
     "Please tap the <b>📱 Share my phone number</b> button, or type your 10-digit number.":
         "<b>📱 મારો ફોન નંબર મોકલો</b> બટન દબાવો, અથવા તમારો 10 આંકડાનો નંબર લખો.",
     "Bhaiyo (E-Side)":
@@ -249,11 +261,17 @@ GU = {
         "કશો ફેરફાર થયો નથી.",
     "That button is from an earlier step.":
         "એ બટન જૂના મેસેજનું છે.",
+    "You wrote that on {day}, but it reached me only now. Which day do you mean?":
+        "એ મેસેજ તમે {day} એ લખ્યો હતો, પણ મને છેક અત્યારે મળ્યો. તમે કયા દિવસની વાત કરો છો?",
+    "I don't know that command.":
+        "એ કમાન્ડ મને ખબર નથી.",
     "Please use the buttons, or type your answer.":
         "બટન દબાવો, અથવા તમારો જવાબ લખો.",
+    "Sorry, I can't read photos, voice messages or stickers.":
+        "માફ કરજો, ફોટા, વોઇસ મેસેજ કે સ્ટિકર હું વાંચી શકતો નથી.",
     "Please answer the newest message, or tap 🏠 Menu.":
         "છેલ્લા મેસેજનો જવાબ આપો, અથવા 🏠 મેનુ દબાવો.",
-    "🤒 I can't come today or tomorrow":
+    "🤒 Can't come today or tomorrow":
         "🤒 આજે કે કાલે નહીં અવાય",
     "📅 I'll be away on a later date":
         "📅 પછીની તારીખે નહીં અવાય",
@@ -369,8 +387,8 @@ GU = {
         "ફરીથી શરૂ કરો",
     "👉 Open form and press Submit":
         "👉 ફોર્મ ખોલો, Submit દબાવો",
-    "⚠️ <b>Not sent yet.</b> Tap 👉 below, then press <b>Submit</b> on the form.":
-        "⚠️ <b>હજી મોકલાયું નથી.</b> નીચે 👉 દબાવો, પછી ફોર્મમાં <b>Submit</b> દબાવો.",
+    "<i>Your reason was long, so I shortened it on the form.</i>":
+        "<i>તમારું કારણ લાંબું હતું, એટલે ફોર્મમાં મેં એને ટૂંકું કર્યું છે.</i>",
     "<b>Step 1 of 2:</b> cancelling your absence":
         "<b>પગલું 1 (કુલ 2):</b> જૂની રજા રદ કરવી",
     "Then tap <b>{button}</b>.":
@@ -383,8 +401,10 @@ GU = {
         "{when} · {reason}",
     "<b>Marking you off again</b>":
         "<b>રજા ફરીથી નોંધવી</b>",
-    "<i>After Submit, tap Back to Telegram on the thank-you page to get a receipt.</i>":
-        "<i>Submit દબાવ્યા પછી, આભારના પાના પર Back to Telegram દબાવો એટલે પહોંચ મળશે.</i>",
+    "<i>After Submit, tap Back to Telegram on the thank-you page, then tap START at the bottom of the chat.</i>":
+        "<i>Submit દબાવ્યા પછી, આભારના પાના પર Back to Telegram દબાવો, પછી સૌથી નીચે START દબાવો.</i>",
+    "{title} · For: <b>{name}</b>":
+        "{title} · કોના માટે: <b>{name}</b>",
     "Morning (AM)":
         "સવાર (AM)",
     "Afternoon (PM)":
@@ -397,22 +417,20 @@ GU = {
         "આખો દિવસ",
     "From {time}":
         "{time} થી",
-    "Thank you. I will message you here when you are back on the schedule for {when}.":
-        "આભાર. તમે ફરી શેડ્યૂલમાં આવો એટલે હું અહીં મેસેજ કરીશ: {when}.",
-    "Thank you. I will message you here when you are marked off for {when}.":
-        "આભાર. તમારી રજા નોંધાય એટલે હું અહીં મેસેજ કરીશ: {when}.",
+    "Thank you. I'll message you here when the form for {when} reaches me (usually a minute).":
+        "આભાર. ફોર્મ મારા સુધી પહોંચે એટલે હું અહીં મેસેજ કરીશ (મોટે ભાગે એકાદ મિનિટમાં): {when}",
     "✅ You're back on the schedule for {when}. See you then!":
         "✅ તમે ફરી શેડ્યૂલમાં છો: {when}. ત્યારે મળીશું!",
-    "📌 Saved. You'll be put back on the schedule for {when} when the schedule is ready.":
-        "📌 સાચવી લીધું છે: {when}. શેડ્યૂલ બનશે ત્યારે તમે ફરી શેડ્યૂલમાં આવશો.",
-    "👀 Received: you can come {when}. A coordinator will check it. Nothing more to do.":
-        "👀 જાણ મળી ગઈ કે તમે આવશો: {when}. કો-ઓર્ડિનેટર તે જોઈ લેશે. તમારે હવે કશું કરવાનું નથી.",
+    "📌 Saved: you can come {when}. That month's schedule isn't made yet, so nothing is changed yet. It will be applied when the schedule is ready.":
+        "📌 સાચવી લીધું છે કે તમે આવશો: {when}. એ મહિનાનું શેડ્યૂલ હજી બન્યું નથી, એટલે હજી કશો ફેરફાર થયો નથી. શેડ્યૂલ બનશે ત્યારે એ લાગુ થશે.",
+    "👀 The form arrived: you can come {when}. But the schedule was <b>NOT changed automatically</b>. A coordinator has to do it by hand. You don't need to do anything more.":
+        "👀 ફોર્મ મળી ગયું કે તમે આવશો: {when}. પણ શેડ્યૂલમાં <b>આપોઆપ ફેરફાર થયો નથી</b>. કો-ઓર્ડિનેટરે એ જાતે કરવાનું છે. તમારે હવે કશું કરવાનું નથી.",
     "✅ You're marked off for {when}. Thank you for letting us know.":
         "✅ તમારી રજા નોંધાઈ ગઈ: {when}. જાણ કરવા બદલ આભાર.",
-    "📌 Saved for {when}. You'll be marked off when the schedule is ready.":
-        "📌 સાચવી લીધું છે: {when}. શેડ્યૂલ બનશે ત્યારે તમારી રજા નોંધાઈ જશે.",
-    "👀 Received for {when}. A coordinator will check it. Nothing more to do.":
-        "👀 તમારી જાણ મળી ગઈ: {when}. કો-ઓર્ડિનેટર તે જોઈ લેશે. તમારે હવે કશું કરવાનું નથી.",
+    "📌 Saved for {when}. That month's schedule isn't made yet, so nothing is marked. It will be applied when the schedule is ready.":
+        "📌 સાચવી લીધું છે: {when}. એ મહિનાનું શેડ્યૂલ હજી બન્યું નથી, એટલે રજા હજી નોંધાઈ નથી. શેડ્યૂલ બનશે ત્યારે એ લાગુ થશે.",
+    "👀 The form for {when} arrived, but the schedule was <b>NOT changed automatically</b>. A coordinator has to do it by hand. You don't need to do anything more.":
+        "👀 ફોર્મ મળી ગયું: {when}. પણ શેડ્યૂલમાં <b>આપોઆપ ફેરફાર થયો નથી</b>. કો-ઓર્ડિનેટરે એ જાતે કરવાનું છે. તમારે હવે કશું કરવાનું નથી.",
     "↩️ I can come · {when}":
         "↩️ આવીશ {when}",
     "❌ {name} cancelled the swap. Your shift {shift} is unchanged if you have not sent your form; if you already did, tap ↩️ I can come after all.":
@@ -435,6 +453,8 @@ GU = {
         "⚠️ <b>નવી તારીખ જણાવવાની હજી બાકી છે.</b>",
     "❌ No new dates":
         "❌ નવી તારીખ નથી",
+    "Nothing else is waiting.":
+        "બીજું કશું બાકી નથી.",
     "You have no upcoming absences.":
         "આવનારા દિવસોમાં તમારી કોઈ રજા નથી.",
     "<i>Cancelled recently: {list}</i>":
@@ -495,16 +515,10 @@ GU = {
         "હવે કયા દિવસે આવી શકશો?",
     "Nothing was sent.":
         "કશું મોકલાયું નથી.",
-    "⚠️ <b>Not sent yet.</b> Tap 👉 below, then press <b>Submit</b> on the form.\nAlready pressed Submit? Then you're done. I'll message you here in a minute.":
-        "⚠️ <b>હજી મોકલાયું નથી.</b> નીચે 👉 દબાવો, પછી ફોર્મમાં <b>Submit</b> દબાવો.\nSubmit દબાવી દીધું છે? તો કામ થઈ ગયું. હું થોડી વારમાં અહીં મેસેજ કરીશ.",
-    "⚠️ <b>Not sent yet.</b> Tap 👉 above, then press <b>Submit</b> on the form.\nAlready pressed Submit? Then you're done. I'll message you here in a minute.":
-        "⚠️ <b>હજી મોકલાયું નથી.</b> ઉપર 👉 દબાવો, પછી ફોર્મમાં <b>Submit</b> દબાવો.\nSubmit દબાવી દીધું છે? તો કામ થઈ ગયું. હું થોડી વારમાં અહીં મેસેજ કરીશ.",
     "First day: <b>{day}</b>\nNow tap the <b>last</b> day:":
         "પહેલો દિવસ: <b>{day}</b>\nહવે <b>છેલ્લો</b> દિવસ દબાવો:",
     "Tap the first day you <b>can come</b>:":
         "જે દિવસથી <b>આવી શકશો</b> તે તારીખ દબાવો:",
-    "OK. Nothing was sent and nothing has changed for {when}.":
-        "ભલે. કશું મોકલાયું નથી અને કશો ફેરફાર થયો નથી: {when}",
     "Please tap a date on the calendar.":
         "કેલેન્ડરમાં તારીખ દબાવો.",
     "That is too far ahead. Please tap a date on the calendar.":
@@ -533,10 +547,10 @@ GU = {
         "📅 નવી તારીખ જણાવો",
     "<b>Step 2 of 2:</b> report your new dates.":
         "<b>પગલું 2 (કુલ 2):</b> નવી તારીખ જણાવો.",
+    "📋 More…":
+        "📋 બાકીનું જુઓ",
     "Days that have passed stay as they were.":
         "વીતી ગયેલા દિવસો જેમ છે તેમ રહેશે.",
-    "{from_day} – {to_day}":
-        "{from_day} – {to_day}",
     "[button] {day} · {part}":
         "{day} {part}",
     "[button] From {time}":
@@ -547,28 +561,28 @@ GU = {
         "🟡 {when}: તમે આવશો એમ જણાવ્યું છે. કો-ઓર્ડિનેટર જોઈ રહ્યા છે",
     "🟡 {when}: you said you can come. Saved until the schedule is ready":
         "🟡 {when}: તમે આવશો એમ જણાવ્યું છે. શેડ્યૂલ બને ત્યાં સુધી સાચવ્યું છે",
-    "🟡 {when}: you said you can come. I'll message you here":
-        "🟡 {when}: તમે આવશો એમ જણાવ્યું છે. હું અહીં મેસેજ કરીશ",
+    "🟡 {when}: you said you can come. Waiting for the form":
+        "🟡 {when}: તમે આવશો એમ જણાવ્યું છે. ફોર્મની રાહ જોવાય છે",
     "🟡 {when}: you said you can come from {day}. Saved until the schedule is ready":
         "🟡 {when}: તમે આવશો એમ જણાવ્યું છે ({day} થી). શેડ્યૂલ બને ત્યાં સુધી સાચવ્યું છે",
     "🟡 {when}: you said you can come from {day}. A coordinator is checking":
         "🟡 {when}: તમે આવશો એમ જણાવ્યું છે ({day} થી). કો-ઓર્ડિનેટર જોઈ રહ્યા છે",
     "✅ {when}: you're marked off":
         "✅ {when}: રજા નોંધાઈ ગઈ",
-    "🟡 {when}: a coordinator is checking":
-        "🟡 {when}: કો-ઓર્ડિનેટર જોઈ રહ્યા છે",
-    "🟡 {when}: saved until the schedule is ready":
-        "🟡 {when}: શેડ્યૂલ બને ત્યાં સુધી સાચવ્યું છે",
-    "🟡 {when}: sent. I'll message you here":
-        "🟡 {when}: મોકલાઈ ગયું. હું અહીં મેસેજ કરીશ",
+    "🟡 {when}: NOT marked off yet. A coordinator has to do it by hand":
+        "🟡 {when}: રજા હજી નોંધાઈ નથી. કો-ઓર્ડિનેટરે જાતે નોંધવાની છે",
+    "🟡 {when}: saved, NOT marked off yet (that month's schedule isn't made)":
+        "🟡 {when}: સાચવ્યું છે, રજા હજી નોંધાઈ નથી (એ મહિનાનું શેડ્યૂલ બન્યું નથી)",
+    "🟡 {when}: waiting for the form":
+        "🟡 {when}: ફોર્મની રાહ જોવાય છે",
     "You are already marked off for {when}.":
         "આ રજા પહેલેથી નોંધાયેલી છે: {when}.",
     "You already reported {when}. Nothing more to do.":
         "આની જાણ તમે પહેલેથી કરી દીધી છે: {when}. તમારે હવે કશું કરવાનું નથી.",
-    "⚠️ <b>Not sent yet:</b> you can come {when}":
-        "⚠️ <b>હજી મોકલાયું નથી:</b> તમે આવશો · {when}",
-    "⚠️ <b>Not sent yet:</b> {when}":
-        "⚠️ <b>હજી મોકલાયું નથી:</b> {when}",
+    "🟡 <b>Waiting for the form:</b> you can come {when}":
+        "🟡 <b>ફોર્મની રાહ જોવાય છે:</b> તમે આવશો · {when}",
+    "🟡 <b>Waiting for the form:</b> {when}":
+        "🟡 <b>ફોર્મની રાહ જોવાય છે:</b> {when}",
     "👉 Open form and press Submit · {when}":
         "👉 ફોર્મ ખોલો {when}",
     "❌ Forget it · {when}":
@@ -583,6 +597,8 @@ GU = {
         "<i>ટેસ્ટ: આજની તારીખ {date} ગણી છે.</i>",
     "👉 More is waiting in 🗓 My absences.":
         "👉 બાકીનું જોવા 🗓 મારી રજાઓ દબાવો.",
+    "👉 More is waiting: tap 📋 More…":
+        "👉 બીજું પણ બાકી છે: ‘📋 બાકીનું જુઓ’ દબાવો.",
     "What do you need to do?":
         "તમારે શું કરવું છે?",
     "{line} · 🔁 swap for {shift}":
@@ -605,16 +621,16 @@ GU = {
         "ભલે. કેલેન્ડરમાં તારીખ દબાવો, અથવા આ રીતે લખો: <b>26 ડિસે</b>",
     "Please tap the day on the calendar.":
         "કેલેન્ડરમાં એ દિવસ દબાવો.",
-    "Last step: tap 👉 below, then press <b>Submit</b> on the form.":
-        "છેલ્લું પગલું: નીચે 👉 દબાવો, પછી ફોર્મમાં <b>Submit</b> દબાવો.",
+    "Tap 👉 below, then press the <b>Submit</b> button at the very bottom of the form. Nothing changes before that.":
+        "નીચે 👉 દબાવો, પછી ફોર્મમાં સૌથી નીચે આવેલું <b>Submit</b> બટન દબાવો. ત્યાં સુધી કશું બદલાશે નહીં.",
     "<b>Step 1 of 3.</b> Which day is the shift you <b>can't do</b>? Tap the date:":
         "<b>પગલું 1 (કુલ 3).</b> કયા દિવસની શિફ્ટમાં <b>નહીં અવાય</b>? તારીખ દબાવો:",
     "<b>Step 2 of 3.</b> Which day do you want <b>instead</b>? Tap the date:":
         "<b>પગલું 2 (કુલ 3).</b> <b>એને બદલે</b> કયો દિવસ જોઈએ છે? તારીખ દબાવો:",
-    "✅ Approved by {name}.":
-        "✅ {name} તરફથી મંજૂરી મળી.",
-    "⚠️ <b>Not sent yet.</b>":
-        "⚠️ <b>ફોર્મ હજી મોકલાયું નથી.</b>",
+    "⚠️ <b>Approved by {name}, but NOT done yet:</b> one more step.":
+        "⚠️ <b>{name} તરફથી મંજૂરી મળી, પણ કામ હજી પૂરું થયું નથી:</b> એક પગલું બાકી છે.",
+    "⚠️ <b>NOT done yet:</b> one more step.":
+        "⚠️ <b>કામ હજી પૂરું થયું નથી:</b> એક પગલું બાકી છે.",
     "🤝 {name} said <b>Yes</b>.":
         "🤝 {name} તરફથી <b>હા</b> આવી ગઈ.",
     "{shift} (swap with {name})":
@@ -633,7 +649,7 @@ GU = {
         "એ જ દિવસ, {part}",
     "<b>Step 3 of 3.</b>\n🔴 You give up: <b>{give}</b>\n🟢 You take: <b>{take}</b>\n\nIs another volunteer swapping shifts with you?":
         "<b>પગલું 3 (કુલ 3).</b>\n🔴 તમે છોડો છો: <b>{give}</b>\n🟢 તમે લો છો: <b>{take}</b>\n\nબીજા કોઈ સ્વયંસેવક તમારી સાથે શિફ્ટની અદલાબદલી કરે છે?",
-    "👥 Yes, I'm swapping with someone":
+    "👥 Yes, swapping with someone":
         "👥 હા, બીજા સ્વયંસેવક સાથે",
     "🙋 No, it's just me":
         "🙋 ના, ફક્ત હું જ",
@@ -643,6 +659,8 @@ GU = {
         "ઉપર ‘✅ હા’ અથવા ‘❌ ના’ દબાવો.",
     "Please tap one of the buttons above.":
         "ઉપરનું કોઈ એક બટન દબાવો.",
+    "You already asked {name} about {shift}. Wait for their answer, or cancel that swap first.":
+        "આ શિફ્ટ માટે તમે {name} ને પૂછી ચૂક્યા છો: {shift}. એમના જવાબની રાહ જુઓ, અથવા પહેલાં એ અદલાબદલી રદ કરો.",
     "You already have a swap for {shift}.":
         "આ શિફ્ટ માટે તમારી એક અદલાબદલી પહેલેથી ચાલુ છે: {shift}.",
     "❌ Cancel this swap":
@@ -665,14 +683,18 @@ GU = {
         "🟢 તમે લો છો: {shift}",
     "{give} → {take}":
         "{give} → {take}",
-    "⚠️ Swap approved. <b>Not sent yet</b>: {swap}":
-        "⚠️ અદલાબદલી મંજૂર. <b>ફોર્મ હજી મોકલાયું નથી</b>: {swap}",
-    "⚠️ Swap ready. <b>Not sent yet</b>: {swap}":
-        "⚠️ અદલાબદલી તૈયાર. <b>ફોર્મ હજી મોકલાયું નથી</b>: {swap}",
+    "🟡 Swap approved, NOT done yet. <b>Waiting for the form:</b> {swap}":
+        "🟡 અદલાબદલી મંજૂર, પણ હજી પૂરી નથી. <b>ફોર્મની રાહ જોવાય છે:</b> {swap}",
+    "🟡 Swap NOT done yet. <b>Waiting for the form:</b> {swap}":
+        "🟡 અદલાબદલી હજી પૂરી નથી. <b>ફોર્મની રાહ જોવાય છે:</b> {swap}",
+    "⚠️ Swap <b>NOT sent yet</b>, I can't reach the coordinators: {swap}":
+        "⚠️ અદલાબદલી <b>હજી મોકલાઈ નથી</b>, કો-ઓર્ડિનેટર સુધી મેસેજ પહોંચતો નથી: {swap}",
     "🟡 Swap waiting for a coordinator: {swap}":
         "🟡 અદલાબદલી · કો-ઓર્ડિનેટરનો જવાબ બાકી: {swap}",
     "{mine} ↔ {theirs}":
         "{mine} ↔ {theirs}",
+    "🟡 Swap waiting for {name}: {swap}":
+        "🟡 અદલાબદલી · {name} નો જવાબ બાકી: {swap}",
     "🟡 Swap waiting for the other volunteer: {swap}":
         "🟡 અદલાબદલી · બીજા સ્વયંસેવકનો જવાબ બાકી: {swap}",
     "🟡 Swap with {name} waiting for a coordinator: {swap}":
@@ -685,6 +707,10 @@ GU = {
         "કો-ઓર્ડિનેટરનો જવાબ આવે એટલે હું અહીં મેસેજ કરીશ. <b>હજી કશું બદલાયું નથી.</b>",
     "🤝 {name} said <b>Yes</b> to the swap.":
         "🤝 અદલાબદલી માટે {name} તરફથી <b>હા</b> આવી ગઈ.",
+    "⚠️ I can't reach the coordinators right now. Your swap is <b>NOT sent</b>.":
+        "⚠️ અત્યારે કો-ઓર્ડિનેટર સુધી મેસેજ પહોંચતો નથી. તમારી અદલાબદલી <b>મોકલાઈ નથી</b>.",
+    "Please contact a coordinator directly. I will keep trying, and I will message you here when it is sent.":
+        "કો-ઓર્ડિનેટરનો સીધો સંપર્ક કરો. હું પ્રયત્ન ચાલુ રાખીશ, અને મોકલાય એટલે અહીં મેસેજ કરીશ.",
     "⚠️ I couldn't reach the coordinators. <b>Nothing was sent.</b>":
         "⚠️ કો-ઓર્ડિનેટર સુધી મેસેજ પહોંચ્યો નહીં. <b>કશું મોકલાયું નથી.</b>",
     "Please try again in a few minutes.":
@@ -701,6 +727,10 @@ GU = {
         "❌ {name} તરફથી તમારી આ અદલાબદલી મંજૂર થઈ નથી: {shift}. તમારી શિફ્ટ એ જ રહેશે.",
     "Your swap for {shift} expired.":
         "તમારી આ અદલાબદલીનો સમય પૂરો થઈ ગયો: {shift}.",
+    "Your shift is unchanged.":
+        "તમારી શિફ્ટ એ જ રહેશે.",
+    "🔁 Ask someone else":
+        "🔁 બીજા કોઈને પૂછો",
     "That swap is no longer open.":
         "એ અદલાબદલી હવે ચાલુ નથી.",
     "They":
@@ -709,6 +739,8 @@ GU = {
         "આ સ્વયંસેવક",
     "{name} already arranged this swap with someone else, so it is no longer open.":
         "{name} ની આ અદલાબદલી બીજા કોઈ સાથે ગોઠવાઈ ગઈ છે, એટલે તે હવે ચાલુ નથી.",
+    "You already said No to this swap.":
+        "આ અદલાબદલી માટે તમે ના પાડી ચૂક્યા છો.",
     "This swap was cancelled.":
         "આ અદલાબદલી રદ થઈ ગઈ છે.",
     "{name}'s swap is no longer open: that day has passed.":
@@ -717,8 +749,8 @@ GU = {
         "{name} ની અદલાબદલી હવે ચાલુ નથી: 7 દિવસમાં જવાબ આવ્યો નહીં. {first} ને ફરીથી મોકલવા કહો.",
     "You already said Yes. Waiting for a coordinator.":
         "તમે હા પાડી ચૂક્યા છો. કો-ઓર્ડિનેટરનો જવાબ બાકી છે.",
-    "You already said Yes. ✅ The swap is approved.":
-        "તમે હા પાડી ચૂક્યા છો. ✅ અદલાબદલી મંજૂર થઈ ગઈ છે.",
+    "You already said Yes. ⚠️ The swap is approved, but <b>NOT done yet</b>.":
+        "તમે હા પાડી ચૂક્યા છો. ⚠️ અદલાબદલી મંજૂર થઈ ગઈ છે, પણ <b>હજી પૂરી થઈ નથી</b>.",
     "✅ This swap is done. Your new shift is confirmed: {shift}.":
         "✅ આ અદલાબદલી થઈ ગઈ. તમારી નવી શિફ્ટ પાકી થઈ ગઈ: {shift}.",
     "You already said Yes. The swap is approved.":
@@ -727,28 +759,72 @@ GU = {
         "કો-ઓર્ડિનેટરે આ અદલાબદલી મંજૂર કરી નથી. તમારી શિફ્ટ એ જ રહેશે.",
     "📤 Send the question to them":
         "📤 એમને સવાલ મોકલો",
-    "Tap the button below and choose the volunteer you're swapping with. They only have to answer <b>Yes</b> or <b>No</b>.":
-        "નીચેનું બટન દબાવો અને જેમની સાથે અદલાબદલી કરવી છે તે સ્વયંસેવકને પસંદ કરો. એમણે ફક્ત <b>હા</b> કે <b>ના</b> કહેવાનું છે.",
+    "Tap the button below, choose the volunteer you're swapping with, <b>then press Send ➤</b>. Nothing is sent until you press Send. They only have to answer <b>Yes</b> or <b>No</b>.":
+        "નીચેનું બટન દબાવો, જેમની સાથે અદલાબદલી કરવી છે તે સ્વયંસેવકને પસંદ કરો, <b>પછી મોકલવાનું બટન ➤ દબાવો</b>. એ બટન દબાવો નહીં ત્યાં સુધી કશું મોકલાશે નહીં. એમણે ફક્ત <b>હા</b> કે <b>ના</b> કહેવાનું છે.",
     "Ask the other volunteer to send this to this bot:\n<code>/trade {code}</code>":
         "બીજા સ્વયંસેવકને કહો કે આ લખાણ અહીં મોકલે:\n<code>/trade {code}</code>",
+    "👥 Didn't get it? Choose them":
+        "👥 એમને ન મળ્યું? નામ પસંદ કરો",
     "<b>Almost done.</b>":
         "<b>બસ, થોડું જ બાકી છે.</b>",
     "I'll message you when they answer. <b>Nothing changes until then.</b>":
         "એમનો જવાબ આવે એટલે હું તમને મેસેજ કરીશ. <b>ત્યાં સુધી કશું બદલાશે નહીં.</b>",
+    "<b>{name} asks: can you swap shifts?</b>\n\n🔴 You give up: <b>{give}</b> ({first} takes it)\n🟢 You take: <b>{take}</b> ({first}'s shift)\n\nIs that OK?":
+        "<b>{name} પૂછે છે: શિફ્ટની અદલાબદલી કરશો?</b>\n\n🔴 તમે છોડો છો: <b>{give}</b> ({first} લેશે)\n🟢 તમે લો છો: <b>{take}</b> ({first} પાસેથી)\n\nચાલશે?",
+    "👥 Choose from my contacts":
+        "👥 કોન્ટેક્ટમાંથી પસંદ કરો",
+    "👉 Answer":
+        "👉 જવાબ આપો",
+    "Sorry, this swap can't be done here. That volunteer is on the {theirs} schedule and you are on the {yours} schedule. The two schedules are separate, so a shift can only be swapped with a volunteer on your own side.":
+        "માફ કરજો, આ અદલાબદલી અહીં થઈ શકે તેમ નથી. એ સ્વયંસેવક {theirs} વિભાગના શેડ્યૂલમાં છે અને તમે {yours} વિભાગના શેડ્યૂલમાં છો. બંને શેડ્યૂલ અલગ છે, એટલે શિફ્ટની અદલાબદલી પોતાના વિભાગના સ્વયંસેવક સાથે જ થઈ શકે છે.",
+    "<b>Who are you swapping with?</b>\nTap <b>👥 Choose from my contacts</b> at the bottom of the screen and pick them.\nOr type their phone number here.":
+        "<b>કોની સાથે અદલાબદલી કરવી છે?</b>\nસૌથી નીચેનું <b>👥 કોન્ટેક્ટમાંથી પસંદ કરો</b> બટન દબાવો અને એમનું નામ પસંદ કરો.\nઅથવા એમનો ફોન નંબર અહીં લખો.",
+    "<b>Who are you swapping with?</b>\nType their phone number here.":
+        "<b>કોની સાથે અદલાબદલી કરવી છે?</b>\nએમનો ફોન નંબર અહીં લખો.",
+    "🔗 Send a link instead":
+        "🔗 લિંક મોકલો",
+    "Can't find them? Send them a link instead.":
+        "એમનું નામ ન મળે તો એમને લિંક મોકલો.",
+    "The list of contacts can't be opened on this phone. Type their phone number here, or send them a link instead.":
+        "આ ફોનમાં કોન્ટેક્ટનું લિસ્ટ નથી ખૂલતું. એમનો ફોન નંબર અહીં લખો, અથવા એમને લિંક મોકલો.",
+    "Please type the full phone number, all 10 digits, like <b>929 555 0100</b>.":
+        "10 આંકડાનો આખો ફોન નંબર લખો, દા.ત. <b>929 555 0100</b>.",
+    "Tap <b>👥 Choose from my contacts</b> at the bottom of the screen, or type their phone number.":
+        "સૌથી નીચેનું <b>👥 કોન્ટેક્ટમાંથી પસંદ કરો</b> બટન દબાવો, અથવા એમનો ફોન નંબર લખો.",
+    "That was too many phone numbers. Please try again in an hour, or tap <b>👥 Choose from my contacts</b> at the bottom of the screen.":
+        "ઘણા બધા ફોન નંબર લખાઈ ગયા. એક કલાક પછી ફરી પ્રયત્ન કરો, અથવા સૌથી નીચેનું <b>👥 કોન્ટેક્ટમાંથી પસંદ કરો</b> બટન દબાવો.",
+    "That's you. Choose the other volunteer.":
+        "એ તો તમે પોતે છો. બીજા સ્વયંસેવકને પસંદ કરો.",
+    "{name} already said No to this swap.":
+        "આ અદલાબદલી માટે {name} તરફથી ના આવી ગઈ છે.",
+    "They haven't used this bot yet. Send them this link. They tap it, then tap <b>START</b> at the bottom, and sign up; then they will see your question.":
+        "એ હજી અહીં જોડાયા નથી. નીચેનું પહેલું બટન દબાવીને એમને લિંક મોકલો. એમણે લિંક દબાવવાની છે, પછી સૌથી નીચે <b>START</b> દબાવીને પોતાની વિગતો આપવાની છે. એ પછી એમને તમારો સવાલ દેખાશે.",
+    "✅ Sent to <b>{name}</b>. I'll message you here when they answer. <b>Nothing changes until then.</b>":
+        "✅ <b>{name}</b> ને સવાલ મોકલાઈ ગયો. એમનો જવાબ આવે એટલે હું તમને અહીં મેસેજ કરીશ. <b>ત્યાં સુધી કશું બદલાશે નહીં.</b>",
+    "⚠️ I couldn't reach <b>{name}</b> on Telegram. <b>Nothing was sent.</b> Send them this link instead. They tap it, then tap <b>START</b> at the bottom.":
+        "⚠️ Telegram પર <b>{name}</b> સુધી મેસેજ પહોંચ્યો નહીં. <b>કશું મોકલાયું નથી.</b> નીચેનું પહેલું બટન દબાવીને એમને લિંક મોકલો. એમણે લિંક દબાવવાની છે, પછી સૌથી નીચે <b>START</b> દબાવવાનું છે.",
+    "🟡 <b>{name}</b> asks to swap shifts with you.":
+        "🟡 <b>{name}</b> તમારી સાથે શિફ્ટની અદલાબદલી કરવા માગે છે.",
+    "👉 Answer {name}":
+        "👉 {name} ને જવાબ આપો",
+    "{name} cancelled their question about swapping shifts. Nothing has changed for you.":
+        "{name} તરફથી આવેલો શિફ્ટની અદલાબદલીનો સવાલ એમણે રદ કર્યો છે. તમારા માટે કશો ફેરફાર થયો નથી.",
+    "⏰ <b>{name}</b> is still waiting for your answer.":
+        "⏰ <b>{name}</b> હજી તમારા જવાબની રાહ જુએ છે.",
+    "🟡 <b>{name}</b> has not answered your swap question yet.":
+        "🟡 <b>{name}</b> તરફથી તમારા અદલાબદલીના સવાલનો જવાબ હજી આવ્યો નથી.",
+    "🔁 Ask again":
+        "🔁 ફરી પૂછો",
     "Jai Swaminarayan. {name} asks: can you swap shifts? You take my {give}. I take your {want}. Tap the link and answer Yes or No.":
         "જય સ્વામિનારાયણ. {name} પૂછે છે: શિફ્ટની અદલાબદલી કરશો? તમે મારી શિફ્ટ લો: {give}. હું તમારી શિફ્ટ લઉં: {want}. લિંક દબાવીને હા કે ના જવાબ આપો.",
+    "Tap the link, then tap START at the bottom of the chat.":
+        "લિંક દબાવ્યા પછી સૌથી નીચે START દબાવો.",
     "That's your own swap. Send it to the volunteer you're swapping with.":
         "આ તો તમારી પોતાની અદલાબદલી છે. આ લિંક જેમની સાથે અદલાબદલી કરવી છે તે સ્વયંસેવકને મોકલો.",
     "Sorry, this swap can't be done here. {name} is on the {theirs} schedule and you are on the {yours} schedule. The two schedules are separate, so a shift can only be swapped with a volunteer on your own side.\n<b>Nothing has changed for you.</b>":
         "માફ કરજો, આ અદલાબદલી અહીં થઈ શકે તેમ નથી. {name} {theirs} વિભાગના શેડ્યૂલમાં છે અને તમે {yours} વિભાગના શેડ્યૂલમાં છો. બંને શેડ્યૂલ અલગ છે, એટલે શિફ્ટની અદલાબદલી પોતાના વિભાગના સ્વયંસેવક સાથે જ થઈ શકે છે.\n<b>તમારા માટે કશો ફેરફાર થયો નથી.</b>",
     "❌ {name} opened your swap, but {name} is on the {theirs} schedule. A shift can only be swapped with a volunteer on your own side ({yours}).\nYour shift {shift} is unchanged.":
         "❌ {name} સાથે આ અદલાબદલી થઈ શકે તેમ નથી, કારણ કે તેઓ {theirs} વિભાગના શેડ્યૂલમાં છે. શિફ્ટની અદલાબદલી પોતાના ({yours}) વિભાગના સ્વયંસેવક સાથે જ થઈ શકે છે.\nતમારી શિફ્ટ એ જ રહેશે: {shift}",
-    "🔁 Ask someone else":
-        "🔁 બીજા કોઈને પૂછો",
-    "You already said No to this swap.":
-        "આ અદલાબદલી માટે તમે ના પાડી ચૂક્યા છો.",
-    "<b>{name} asks: can you swap shifts?</b>\n\n🔴 You give up: <b>{give}</b> ({first} takes it)\n🟢 You take: <b>{take}</b> ({first}'s shift)\n\nIs that OK?":
-        "<b>{name} પૂછે છે: શિફ્ટની અદલાબદલી કરશો?</b>\n\n🔴 તમે છોડો છો: <b>{give}</b> ({first} લેશે)\n🟢 તમે લો છો: <b>{take}</b> ({first} પાસેથી)\n\nચાલશે?",
     "This swap is already approved and your form was sent. If you can't do it after all, tap ↩️ I can come below, and tell {name}.":
         "આ અદલાબદલી મંજૂર થઈ ગઈ છે અને તમારું ફોર્મ મોકલાઈ ગયું છે. હવે ન ફાવે તેમ હોય તો નીચે ‘↩️ આવીશ’ દબાવો, અને {name} ને જણાવો.",
     "This swap is already approved and your form was sent. If you can't do it after all, please tell {name} and a coordinator.":
@@ -757,6 +833,8 @@ GU = {
         "❌ {name} તરફથી અદલાબદલી રદ થઈ. તમારી શિફ્ટ એ જ રહેશે: {shift}",
     "{name} already has a swap for that shift, so this one is no longer open.":
         "એ શિફ્ટ માટે {name} ની બીજી અદલાબદલી ચાલુ છે, એટલે આ હવે ચાલુ નથી.",
+    "⚠️ {name} said Yes to your swap, but I can't reach the coordinators right now. The swap is <b>NOT sent</b>.":
+        "⚠️ તમારી અદલાબદલી માટે {name} તરફથી હા આવી, પણ અત્યારે કો-ઓર્ડિનેટર સુધી મેસેજ પહોંચતો નથી. અદલાબદલી <b>મોકલાઈ નથી</b>.",
     "⚠️ I couldn't reach the coordinators. <b>Nothing was sent.</b> Please tap Yes again in a few minutes.":
         "⚠️ કો-ઓર્ડિનેટર સુધી મેસેજ પહોંચ્યો નહીં. <b>કશું મોકલાયું નથી.</b> થોડી મિનિટ પછી ફરીથી હા દબાવો.",
     "⚠️ {name} said Yes to your swap, but I couldn't reach the coordinators. <b>Nothing was sent.</b> They will tap Yes again in a few minutes.":
@@ -791,6 +869,14 @@ GU = {
         "ના, ચાલુ રાખો",
     "{name} has sent their form. Yours is still waiting. 👉":
         "{name} નું ફોર્મ મોકલાઈ ગયું છે. તમારું હજી બાકી છે. 👉",
+    "⏳ I have not had {name}'s form yet, so the swap is not complete. I have reminded them. If it is urgent, please call a coordinator.":
+        "⏳ {name} નું ફોર્મ મને હજી મળ્યું નથી, એટલે અદલાબદલી હજી પૂરી થઈ નથી. મેં એમને યાદ કરાવ્યું છે. ઉતાવળ હોય તો કો-ઓર્ડિનેટરને ફોન કરો.",
+    "⏰ No coordinator has answered your swap for {shift} yet. Your shift is unchanged: please come, or call a coordinator.":
+        "⏰ તમારી અદલાબદલીનો કો-ઓર્ડિનેટર તરફથી હજી જવાબ આવ્યો નથી: {shift}. તમારી શિફ્ટ એ જ રહેશે, એટલે આવજો, અથવા કો-ઓર્ડિનેટરને ફોન કરો.",
+    "⚠️ You are marked off for {old}. Your new shift {new} is <b>NOT confirmed yet</b>. Please check with a coordinator.":
+        "⚠️ તમારી રજા નોંધાઈ ગઈ છે: {old}. પણ તમારી નવી શિફ્ટ <b>હજી પાકી થઈ નથી</b>: {new}. કો-ઓર્ડિનેટરને પૂછી લો.",
+    "⚠️ Your new shift {new} is <b>NOT confirmed yet</b>. Please check with a coordinator.":
+        "⚠️ તમારી નવી શિફ્ટ <b>હજી પાકી થઈ નથી</b>: {new}. કો-ઓર્ડિનેટરને પૂછી લો.",
     "Thanks, {first}. And your <b>last name</b>?":
         "આભાર, {first}. અને તમારી <b>અટક</b>?",
     "Please tap ✅ Yes or ✏️ No.":
@@ -815,6 +901,56 @@ GU = {
         "📅 રજા: <b>{dates}</b>",
     "{question}\nYou chose: <b>{choice}</b>":
         "{question}\nતમારી પસંદગી: <b>{choice}</b>",
+    "⚠️ <b>NOT done yet: one more step</b>":
+        "⚠️ <b>હજી કામ પૂરું થયું નથી: એક પગલું બાકી છે</b>",
+    "👉 Tap the button below, then press the <b>Submit</b> button at the very bottom of the form.":
+        "👉 નીચેનું બટન દબાવો, પછી ફોર્મમાં સૌથી નીચે આવેલું <b>Submit</b> બટન દબાવો.",
+    "You are done only when the form page says “Your response was submitted”.":
+        "ફોર્મના પાના પર “Your response was submitted” લખેલું દેખાય ત્યારે જ કામ પૂરું થયું ગણાય.",
+    "I'll message you here when the form reaches me (usually a minute).":
+        "ફોર્મ મારા સુધી પહોંચે એટલે હું અહીં મેસેજ કરીશ (મોટે ભાગે એકાદ મિનિટમાં).",
+    "I haven't heard from the form yet.":
+        "ફોર્મ હજી મારા સુધી પહોંચ્યું નથી.",
+    "✅ Yes, I pressed Submit":
+        "✅ હા, Submit દબાવ્યું છે",
+    "👉 Open the form again":
+        "👉 ફોર્મ ફરી ખોલો",
+    "❌ I don't need it":
+        "❌ હવે જરૂર નથી",
+    "Did you press <b>Submit</b> on the form for {when}?":
+        "તમે ફોર્મમાં <b>Submit</b> દબાવ્યું હતું? ({when})",
+    "Did you press <b>Submit</b> on the form to say you can come {when}?":
+        "તમે આવશો એ જણાવવા ફોર્મમાં <b>Submit</b> દબાવ્યું હતું? ({when})",
+    "Did you press <b>Submit</b> on the form for your swap ({when})?":
+        "તમારી અદલાબદલી માટે ફોર્મમાં <b>Submit</b> દબાવ્યું હતું? ({when})",
+    "⏰ I still haven't heard from the form for {when}. Did you press <b>Submit</b> on the form?":
+        "⏰ ફોર્મ હજી મારા સુધી પહોંચ્યું નથી: {when}. તમે ફોર્મમાં <b>Submit</b> દબાવ્યું હતું?",
+    "I never heard from the form for {when}. If you still can't come, please tell a coordinator or start again.":
+        "ફોર્મ મારા સુધી પહોંચ્યું જ નથી: {when}. હજી પણ ન અવાય તેમ હોય તો કો-ઓર્ડિનેટરને જણાવો, અથવા ફરીથી શરૂ કરો.",
+    "I never heard from the form for {when} (you can come). If you want to come, please tell a coordinator or start again.":
+        "તમે આવશો એ ફોર્મ મારા સુધી પહોંચ્યું જ નથી: {when}. આવવું હોય તો કો-ઓર્ડિનેટરને જણાવો, અથવા ફરીથી શરૂ કરો.",
+    "I never heard from the form for your swap ({when}). As far as I know your shift has NOT changed. Please tell a coordinator.":
+        "તમારી અદલાબદલીનું ફોર્મ મારા સુધી પહોંચ્યું જ નથી ({when}). મારી જાણ મુજબ તમારી શિફ્ટ બદલાઈ નથી. કો-ઓર્ડિનેટરને જણાવો.",
+    "I still have not received your form for {when}. I've told the coordinators so nobody misses it.":
+        "તમારું ફોર્મ હજી મને મળ્યું નથી: {when}. કોઈનું ધ્યાન બહાર ન રહે એટલે મેં કો-ઓર્ડિનેટરને જણાવી દીધું છે.",
+    "I still have not received your form for {when}. I could not tell the coordinators myself: please tell a coordinator, so nobody misses it.":
+        "તમારું ફોર્મ હજી મને મળ્યું નથી: {when}. હું પોતે કો-ઓર્ડિનેટરને જણાવી શક્યો નથી: કોઈનું ધ્યાન બહાર ન રહે એટલે તમે કો-ઓર્ડિનેટરને જણાવો.",
+    "✅ You are back on the schedule for {when}.\n⚠️ <b>You have NOT reported new dates yet.</b>":
+        "✅ તમે ફરી શેડ્યૂલમાં છો: {when}.\n⚠️ <b>નવી તારીખ જણાવવાની હજી બાકી છે.</b>",
+    "⚠️ <b>You have NOT reported new dates yet.</b> (You were changing {when}.)":
+        "⚠️ <b>નવી તારીખ જણાવવાની હજી બાકી છે.</b> (તમે આ તારીખ બદલતા હતા: {when})",
+    "⚠️ You never reported new dates after cancelling {when}. You are <b>NOT marked off for any new dates</b>. If you will be away, please report it from the menu.":
+        "⚠️ {when} ની રજા રદ કર્યા પછી તમે નવી તારીખ જણાવી નથી. <b>નવી કોઈ તારીખ માટે તમારી રજા નોંધાઈ નથી</b>. ન અવાય તેમ હોય તો મેનુમાંથી જાણ કરો.",
+    "🟡 Nobody has opened your swap question for {shift} yet. It is only sent once you press Send ➤ in their chat.":
+        "🟡 તમારી અદલાબદલીનો સવાલ હજી કોઈએ ખોલ્યો નથી: {shift}. એમની ચેટ ખોલીને મોકલવાનું બટન ➤ દબાવો ત્યારે જ એ મોકલાય છે.",
+    "Thank you. I have not received it yet. If it has not reached me in {n} minutes, I will tell the coordinators so nobody misses it.":
+        "આભાર. ફોર્મ હજી મને મળ્યું નથી. {n} મિનિટમાં ન મળે તો કોઈનું ધ્યાન બહાર ન રહે એટલે હું કો-ઓર્ડિનેટરને જણાવીશ.",
+    "Thank you. I have not received it yet. If it has not reached me in {n} minutes, I will message you again.":
+        "આભાર. ફોર્મ હજી મને મળ્યું નથી. {n} મિનિટમાં ન મળે તો હું તમને ફરી મેસેજ કરીશ.",
+    "OK, {when} is off this list. If you already pressed Submit, the form WAS sent; to undo that use 🤒 Undo: I can't come. Otherwise nothing was sent.":
+        "ભલે, આ લિસ્ટમાંથી કાઢી નાખ્યું: {when}. તમે Submit દબાવી દીધું હોય તો ફોર્મ મોકલાઈ ગયું છે; એ પાછું ફેરવવા 🤒 ના, નહીં અવાય દબાવો. નહીંતર કશું મોકલાયું નથી.",
+    "OK, {when} is off this list. If you already pressed Submit, your absence WAS sent; to undo it use ↩️ I can come. Otherwise nothing was sent.":
+        "ભલે, આ લિસ્ટમાંથી કાઢી નાખ્યું: {when}. તમે Submit દબાવી દીધું હોય તો તમારી રજાની જાણ મોકલાઈ ગઈ છે; એ રદ કરવા ↩️ આવીશ દબાવો. નહીંતર કશું મોકલાયું નથી.",
     "[button] {wd}, {mon} {day}, {year}":
         "{day} {mon} {year}",
     "[button] {wd}, {mon} {day}":
@@ -823,6 +959,12 @@ GU = {
         "{wd}, {day} {mon} {year}",
     "{wd}, {mon} {day}":
         "{wd}, {day} {mon}",
+    "[button] {wd1}, {mon} {day1}–{wd2}, {mon} {day2}, {year}":
+        "{day1}–{day2} {mon} {year}",
+    "[button] {wd1}, {mon} {day1}–{wd2}, {mon} {day2}":
+        "{day1}–{day2} {mon}",
+    "[button] {from_day}–{to_day}":
+        "{from_day}–{to_day}",
     "{month} {year}":
         "{month} {year}",
 }

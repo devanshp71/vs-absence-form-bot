@@ -156,6 +156,8 @@ BUTTON = "[button] "   # prefix of the keys of texts worded differently on a but
 OPTIONAL_FIELDS = {
     BUTTON + "{wd}, {mon} {day}": {"wd"},
     BUTTON + "{wd}, {mon} {day}, {year}": {"wd"},
+    BUTTON + "{wd1}, {mon} {day1}–{wd2}, {mon} {day2}": {"wd1", "wd2"},
+    BUTTON + "{wd1}, {mon} {day1}–{wd2}, {mon} {day2}, {year}": {"wd1", "wd2"},
 }
 
 
@@ -295,9 +297,26 @@ def fmt_day(d, year: bool = False, button: bool = False) -> str:
     return T("{wd}, {mon} {day}", wd=wd, mon=mon, day=d.day)
 
 
+def fmt_range_button(a, b, year_a: bool = False, year_b: bool = False) -> str:
+    """Two days ON A BUTTON, an unspaced en dash between them: 'Mon, Jan 4–Sun,
+    Jan 10, 2027'. Two days of one month have their own pattern, so that a
+    language can name the month once ('4–10 જાન્યુ 2027')."""
+    if (a.year, a.month) == (b.year, b.month) and not year_a:
+        wd1, wd2, mon = weekday_short(a), weekday_short(b), month_short(a.month)
+        if year_b:
+            return Tb("{wd1}, {mon} {day1}–{wd2}, {mon} {day2}, {year}", wd1=wd1, wd2=wd2, mon=mon, day1=a.day, day2=b.day,
+                      year=b.year)
+        return Tb("{wd1}, {mon} {day1}–{wd2}, {mon} {day2}", wd1=wd1, wd2=wd2, mon=mon, day1=a.day, day2=b.day)
+    return Tb("{from_day}–{to_day}", from_day=fmt_day(a, year=year_a, button=True), to_day=fmt_day(b, year=year_b, button=True))
+
+
 def fmt_month_year(month: int, year: int) -> str:
-    """The calendar's title: 'December 2026'."""
-    return T("{month} {year}", month=month_full(month), year=year)
+    """The calendar's title: 'December 2026'. It shares its row with the two
+    arrows (a third of the width, 8 letter boxes): a language whose full
+    month names are longer than that sets CAL_TITLE_SHORT_MONTH = True in its
+    file and gets the short name ('ડિસે 2026')."""
+    short = current_lang() == "gu" and getattr(lang_gu, "CAL_TITLE_SHORT_MONTH", True)
+    return T("{month} {year}", month=month_short(month) if short else month_full(month), year=year)
 
 
 # --------------------------------------------------------------------------
