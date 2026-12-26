@@ -3527,14 +3527,18 @@ def _send_result(chat_id, text, markup, say=None, ref=None) -> None:
         if rec.get("auto") and _by_hand(rec):
             _flush_group_outbox()  # they read "approved, you don't need to do anything": still true; "done" comes when a coordinator taps Done
             return
+        if rec.get("swap_aid") and rec.get("kind") == "absence" and _cancel_of(rec) is not None:
+            _flush_group_outbox()  # they cancelled it already: the answer to the older form tells them nothing
+            return
+        words = "\n".join(ln for ln in text.split("\n") if not ln.startswith("📧"))
+        if rec.get("_told") == words:  # (saved in December, applied in January: they already read "Got it", and it stays on the screen)
+            _flush_group_outbox()
+            return
     _drop_form_screen(chat_id, ref)
     tag = None
     if SIMPLE and ref:
         rec = next((r for r in (users.get(chat_id) or {}).get("requests") or [] if r.get("ref") == ref), None) or {}
         words = "\n".join(ln for ln in text.split("\n") if not ln.startswith("📧"))
-        if rec.get("_told") == words:  # (saved in December, applied in January: the volunteer already read "Got it")
-            _flush_group_outbox()
-            return
         rec["_told"] = words
         tag = _result_tag(users.get(chat_id) or {}, rec)
     with _req_lock:
@@ -3619,7 +3623,7 @@ def _queue_group_note(reqs: list, rec: dict, kind: str, status: str) -> None:
         if _swap_form_in(rec, status, _req_shift(rec) if changed else "", approved if changed else ""):
             return
         # The swap's own post is no longer known: a plain TO DO.
-        text = f"📝 <b>TO DO · ADD TO THE SCHEDULE</b>\n👤 {who}\n🟢 Add: {want}\n{_marked_line(status, shift)}"
+        text = f"📝 <b>TO DO · ADD TO THE SCHEDULE</b>\n👤 {who}\n👉 By hand: please add {want}\n{_marked_line(status, shift)}"
         if changed:
             text += f"\n⚠️ The form says {shift}; the approved swap was {esc(approved)}."
         _group_outbox.append((rec["swap_group"], text))
@@ -3646,9 +3650,16 @@ def _queue_partner_cancel(target: dict) -> str:
     esc = lambda v: html.escape(str(v or ""), quote=False)  # noqa: E731
     name, p_shift = esc(target.get("partner_name")), esc(target.get("partner_shift"))
     other = _swap_partner_req(target)
-    if other is not None and other.get("status") == "cancelled":
+    if other is not None and (other.get("status") == "cancelled" or SIMPLE and _cancel_of(other) is not None):
         return f"\n{name} already cancelled their half ({p_shift})."
     submitted = other is not None and (other.get("rid") or other.get("status") != "opened")
+    if SIMPLE:
+        _unhand(other, target)
+        state = _on_schedule(other)
+        if submitted and state == "no":  # the form came back, but nothing was changed on the schedule
+            submitted, other["swap_off"] = False, True
+        elif submitted:
+            submitted = state if state != "yes" else True
     if other is not None and not submitted:
         other["swap_off"] = True  # the menu stops offering their form
         hit = _swap_appr(target) if SIMPLE else None
@@ -3660,15 +3671,17 @@ def _queue_partner_cancel(target: dict) -> str:
     if submitted and cancel_enabled():
         rows.append([[_L(N("↩️ I can come after all")), f"latest:cancel:{other['ref']}"]])
     mine = _L_esc(_L_partner_shift(target))  # worded in the other volunteer's language when it is sent
+    given = _L_esc(_L_req_shift(target))  # the shift they had taken over: it is not theirs any more
     # (the name is always known: a volunteer without one cannot act before signing up again, and
     #  "swap_who" is on every swap's record. Should both ever be empty: "the other volunteer".)
     if SIMPLE:
         owner_rec = ((users.get(target.get("swap_owner")) or {}).get("approvals") or {}).get(target.get("swap_aid") or "")
         _queue_say(target["partner_chat"],
                    _L(_S_BACK_OUT if rows else N("❌ {name} cancelled the swap. Your shift {shift} is unchanged."),
-                      name=first or _L(N("the other volunteer")), shift=mine),
+                      name=first or _L(N("the other volunteer")), shift=mine, given=given),
                    rows + _L_MENU_ROW, tag=_sw_tag(target.get("swap_aid"), owner_rec))
-        return _partner_cancel_line(name, p_shift, submitted)
+        return _partner_cancel_line(name, p_shift, submitted) + (
+            f"\n👉 By hand: if you already added {name} to {esc(_req_shift(target))}, please remove them." if submitted else "")
     _queue_say(target["partner_chat"],
                _L(N("❌ {name} cancelled the swap. Your shift {shift} is unchanged if you have not sent your form; "
                     "if you already did, tap ↩️ I can come after all."), name=first or _L(N("the other volunteer")), shift=mine),
@@ -3677,9 +3690,12 @@ def _queue_partner_cancel(target: dict) -> str:
 
 
 def _partner_cancel_line(name: str, p_shift: str, submitted) -> str:
+    if submitted in ("saved", "way"):
+        return (f"\n⚠️ {name}: {p_shift} is saved and will be marked off when that month's schedule is loaded." if submitted == "saved"
+                else f"\n⚠️ {name}: the schedule has not answered yet. Please check whether they are marked off {p_shift}.")
     if submitted:
         return f"\n⚠️ {name} is still marked off {p_shift}."
-    return f"\n⚠️ {name} still has {p_shift} (form not sent)."
+    return f"\n👍 {name} still has {p_shift}: nothing was changed there."
 
 
 def _deliver_note(item: dict) -> bool:
@@ -3919,12 +3935,17 @@ def _swap_is_off(rec: dict) -> bool:
             return False
         owner, _aid, appr, key = hit
         me = next((p["name"] for p in _swap_people(owner, appr) if p["key"] == key), None)
-        return appr.get("status") != "approved" or bool(appr.get("back") and appr["back"] != me)
+        return appr.get("status") != "approved" or bool(appr.get("back") and (appr["back"] != me or SIMPLE and not rec.get("undoes")))
 
 
 def _left_by_hand(rec: dict) -> bool:
     """The flow could not write this swap on the schedule ("needs review", 0 rows), or never answered (hand)."""
     return (rec.get("status") == "review" and not _rows_changed(rec)) or (bool(rec.get("hand")) and rec.get("status") == "sent")
+
+
+def _off_untouched(rec: dict) -> bool:
+    """A swap that is off, and its form changed nothing on the schedule: there is nothing to cancel, nothing to list."""
+    return SIMPLE and rec.get("kind") == "absence" and bool(rec.get("swap_aid")) and _left_by_hand(rec) and _swap_is_off(rec) and _on_schedule(rec) == "no"
 
 
 def _by_hand(rec: dict) -> bool:
@@ -3945,7 +3966,7 @@ def _swaps_half(u: dict) -> list:
         last = _rec_dates(r)[1] if r.get("swap_aid") and r.get("kind") == "absence" else None
         if last is None or last < today or r.get("swap_off") or r.get("superseded") or r.get("gone") or _coming_after_all(u, r):
             continue
-        if (r.get("auto") and r.get("status") == "sent" and not r.get("rid")) or _by_hand(r):
+        if (r.get("auto") and r.get("status") == "sent" and not r.get("rid") and not r.get("hand")) or _by_hand(r):
             out[r["swap_aid"]] = r
     return [r for aid, r in out.items() if not _swap_is_off(r)]
 
@@ -3966,7 +3987,9 @@ def _result_words(rec: dict, kind: str, status: str, picked=None, email: str = "
         elif rec.get("change") and not rec.get("step2_started"):
             text = (T("✅ <b>Got it.</b> Cancelled: {when}.", when=words) + "\n"
                     + T("👉 Now tap <b>{button}</b>.", button=T_dyn(REPORT_NEW)))
-    if swap and _swap_is_off(rec):
+    if swap and status == "NeedsReview" and _off_untouched(rec):
+        text = T("❌ Swap cancelled. Your shift {shift} is unchanged.", shift=html.escape(_summary_words(rec, kind), quote=False))
+    elif swap and _swap_is_off(rec):
         text += "\n" + T("⚠️ <b>But this swap is not approved any more.</b> If you can come, tap ↩️ I can come after all.")
     elif swap:
         hand = _by_hand(rec)
@@ -4529,6 +4552,8 @@ def _already_answered(u: dict, kind, first, last, part) -> bool:
 
 @english
 def apply_phone_result(payload: dict) -> bool:
+    if len(_digits(payload.get("phone"))) < 10:
+        payload = {**payload, "email": ""}  # four digits do not prove who this is: nothing is sent to an address, or kept, on that
     is_owner = _phone_match(payload)
     rid = str(payload.get("rid") or "").strip()
     kind = str(payload.get("kind") or "").strip()
@@ -4605,6 +4630,10 @@ def apply_phone_result(payload: dict) -> bool:
                                "open form: %s. The flow should send the full phone number (parameter phone=).",
                                len(sharing), "matched on kind + exact dates + part of the day" if len(pool) == 1
                                else "treated as unmatched, nobody was messaged")
+            if len(pool) > 1 and payload.get("fn"):  # one phone number in a family, both away that day: the name on the form decides
+                word = lambda *w: " ".join(" ".join(str(x or "") for x in w).lower().split())  # noqa: E731
+                named = {c: rs for c, rs in pool.items() if word(users[c].get("first_name"), users[c].get("last_name")) == word(payload["fn"], payload.get("ln"))}
+                pool = named if len(named) == 1 else pool
             pool = _swap_narrow(pool, rid, first, last, part)  # same last 4 digits on both sides of a swap
             if len(pool) != 1:
                 if not pool and len(owners) == 1:
@@ -4624,7 +4653,8 @@ def apply_phone_result(payload: dict) -> bool:
             # Two requests for the same day (AM and PM): the form's part decides.
             recs = [r for r in recs if part and r.get("part_of_day") == part] or recs
             # (a form they went back from, or replaced, never wins over the one that took its place)
-            rec = max(recs, key=lambda r: (not r.get("gone"), r.get("created", "")))
+            # (and the form the bot itself sent wins over one that was only opened)
+            rec = max(recs, key=lambda r: (not r.get("gone"), (r.get("auto") or {}).get("s") == "sent", r.get("created", "")))
             rec["rid"] = rid
             # A blank part/time from the flow means "not reported", not "changed".
             form = _form_summary(kind, first, last, part or rec.get("part_of_day", ""),
@@ -4806,7 +4836,7 @@ def handle_flow_result_rss(query: str, apply: bool = True) -> "tuple[int, bytes]
 
 
 def _handle_phone_rss(q, get, apply: bool) -> "tuple[int, bytes]":
-    """GET /flow-result-rss?phone4=&phone=&rid=&kind=&status=&rows=&first=&last=&part=&time=[&k=]
+    """GET /flow-result-rss?phone4=&phone=&rid=&kind=&status=&rows=&first=&last=&part=&time=[&fn=&ln=][&k=]
     (RESULT_MATCH_PHONE=1). Same rules as the ref variant: always 200 + a
     feed, except 403 on a wrong k."""
     rid = get("rid")
@@ -4820,7 +4850,7 @@ def _handle_phone_rss(q, get, apply: bool) -> "tuple[int, bytes]":
             "phone4": get("phone4"), "phone": _digits(get("phone"))[:15], "rid": rid, "kind": get("kind"), "status": get("status"),
             "rows": rows, "first": get("first"), "last": get("last"),
             "part": get("part")[:100], "time": get("time")[:100], "note": get("note")[:500],
-            "email": get("email")[:254],
+            "email": get("email")[:254], "fn": get("fn")[:60], "ln": get("ln")[:60],
         }])
     return 200, rss_body(feed_id)
 
@@ -4888,8 +4918,10 @@ def _in_backend(u: dict, r: dict) -> bool:
     until the cancel itself has come back."""
     if not r.get("hand") and (not r.get("rid") or r.get("status") not in ("applied", "pending", "review")):
         return False  # (hand: the flow never answered; a coordinator put it on the schedule and tapped Done: see _by_hand)
+    if r.get("hand") and not r.get("rid") and _swap_is_off(r) and _on_schedule(r) != "yes":
+        return False  # the schedule never answered, and the swap is off: the coordinators check it by hand
     back = _waiting_back(u, r)
-    return not (_coming_after_all(u, r) and back.get("rid")) and not _by_hand(r)
+    return not (_coming_after_all(u, r) and back.get("rid")) and not _by_hand(r) and not _off_untouched(r)
 
 
 def _simple_mine(chat_id, u: dict, start: int = 0) -> None:
@@ -4911,7 +4943,7 @@ def _simple_mine(chat_id, u: dict, start: int = 0) -> None:
 
 def _mine_label(r: dict) -> str:
     """One absence on its button, never cut: a long range is named by its first day (the next screen has it all)."""
-    icon = "🔁 " if r.get("swap") else "🕕 " if _comes_later(r) else "🤒 "
+    icon = "🔁 " if r.get("swap") and not _swap_is_off(r) else "🕕 " if _comes_later(r) else "🤒 "
     label = icon + _rec_when(r, button=True)
     first, last = _rec_dates(r)
     if _fits_button(label) or first is None:
@@ -4935,12 +4967,13 @@ def _simple_one(chat_id, u: dict, ref: str) -> None:
     if rec is None or not cancel_enabled():
         _menu_with_note(chat_id, u, T_dyn(NOTE_STALE))
         return
-    if rec.get("swap"):
+    swap = bool(rec.get("swap")) and not _swap_is_off(rec)  # (the other one cancelled: only "can't come" is left of it)
+    if swap:
         text = (T("🔴 You give up: {shift}", shift=_esc(_rec_when(rec))) + "\n"
                 + T("🟢 You take: {shift}", shift=_esc(_take_words(rec.get("swap_take"), rec["swap"], rec))))
     else:
         text = (T("🕕 I'll come later that day") if _comes_later(rec) else T("🤒 Can't come")) + "\n📅 " + _esc(_rec_when(rec))
-    rows = [[(T_dyn(SWAP_CANCEL) if rec.get("swap") else T("↩️ I can come after all"), f"mine:in:{ref}")]]
+    rows = [[(T_dyn(SWAP_CANCEL) if swap else T("↩️ I can come after all"), f"mine:in:{ref}")]]
     if not rec.get("swap"):  # (a swap's dates were agreed: it is cancelled, not changed)
         rows.append([(T_dyn(LATEST_CHANGE), f"latest:change:{ref}")])
     send_message(chat_id, text, kb(rows + [[(T_dyn(BACK), "mine:list"), _menu_btn()]]))
@@ -6077,7 +6110,7 @@ STEP_IDLE = datetime.timedelta(minutes=30)   # an unanswered question is dropped
 UNSENT_KEEP = datetime.timedelta(hours=24)   # how long "Not sent yet" / "New dates not reported yet" stay up
 NOTE_IDLE = N("That was a while ago. Let's start again.")
 NOTE_OLD_CAL = N("That calendar is old. Let's start again.")
-NOTE_NOT_UNDERSTOOD = N("I didn't understand that. Please tap what you need:")
+NOTE_NOT_UNDERSTOOD = N("I didn't understand that. Please tap a button.")
 DATE_HELP = N("Tap it on the calendar, or type it like: <b>Dec 26</b>")
 DATE_NOT_UNDERSTOOD = N("I didn't understand that date. Tap it on the calendar, or type it like: <b>Dec 26</b>")
 FORGET_BTN = N("❌ Forget it")
@@ -6579,7 +6612,7 @@ def active_shifts(u: dict) -> list:
     day) once, the newest request for it, ordered by date."""
     reqs = u.get("requests") or []
     where = {id(r): i for i, r in enumerate(reqs)}
-    recs = [r for r in upcoming_absences(u, limit=None) if r.get("status") != "cancelled"]
+    recs = [r for r in upcoming_absences(u, limit=None) if r.get("status") != "cancelled" and not _off_untouched(r)]
     out = []
     for r in sorted(recs, key=lambda r: -where.get(id(r), 0)):
         if not any(_same_shift(r, x) for x in out):
@@ -6684,6 +6717,8 @@ def unsent_forms(u: dict) -> list:
 
 def _unsent_line(r: dict) -> str:
     when = _esc(_rec_when(r))
+    if SIMPLE and _of_swap(r):
+        return T("🟡 <b>Swap not cancelled yet:</b> {when}", when=when)
     if SIMPLE:
         return (T("🟡 <b>Not finished:</b> you can come {when}", when=when) if r.get("kind") == "back_in"
                 else T("🟡 <b>Not finished:</b> {when}", when=when))
@@ -6695,6 +6730,8 @@ def _unsent_line(r: dict) -> str:
 def _unsent_rows(r: dict, when: str = "") -> list:
     """The form button and "Forget it" of a form not sent yet; `when` names
     the shift on both when there is more than one form on the screen."""
+    if SIMPLE and _of_swap(r):
+        return [[{"text": T("❌ Finish cancelling"), "url": r["form_url"]}], [{"text": T("🔁 Keep my swap"), "callback_data": f"unsent:no:{r['ref']}"}]]
     return [[{"text": _form_label(when), "url": r["form_url"]}],
             [{"text": _forget_label(when), "callback_data": f"unsent:no:{r['ref']}"}]]
 
@@ -7554,7 +7591,7 @@ _FINISH = N("✅ Finish")
 _SEND_HOW = N("👉 Tap below, choose them, then press <b>Send</b>.")
 _FINISH_HOW = N("👉 Tap <b>✅ Finish</b>, then press <b>Submit</b> on the form.")
 # (the other volunteer's form came in, then this one cancelled)
-_S_BACK_OUT = N("❌ {name} cancelled the swap.\nIf you can come {shift}, tap <b>↩️ I can come after all</b>.")
+_S_BACK_OUT = N("❌ {name} cancelled the swap.\n🔴 Please don't come {given}.\nIf you can come {shift}, tap <b>↩️ I can come after all</b>.")
 _S_HELD = N("⚠️ <b>Your swap is NOT sent yet</b>, but I'll keep trying. If your shift is soon, please call a coordinator.")
 LEAD_SIMPLE = N("🎉 <b>Your swap is approved.</b>")
 _AUTO_HOW = N("You don't need to do anything else.")
@@ -8144,7 +8181,7 @@ def swap_typed(chat_id, u, text) -> None:
             _ask_again(chat_id, u, T("👇 Please tap a button.") if SIMPLE else T("Please tap ✅ Yes or ❌ No above."), kb([[_menu_btn()]]))
         return
     if step in ("swap_give_day", "swap_want_day"):
-        _ask_again(chat_id, u, T("Please tap a date on the calendar.") if SIMPLE else T_dyn(TAP_CALENDAR), kb([[_menu_btn()]]))
+        _ask_again(chat_id, u, T("👇 Please tap a day.") if SIMPLE else T_dyn(TAP_CALENDAR), kb([[_menu_btn()]]))
         return
     if step == "swap_who":
         _who_typed(chat_id, u, text)
@@ -8431,6 +8468,8 @@ def cancel_approved_swap(chat_id, u, aid) -> None:
             if mine.get("partner_chat") is not None:
                 other = _swap_partner_req(mine)
                 other_sent = other is not None and bool(other.get("rid") or other.get("status") != "opened")
+                if SIMPLE and other_sent and other.get("status") != "cancelled" and _on_schedule(other) == "no":
+                    other_sent, other["swap_off"] = False, True  # their form came back, but nothing was changed on the schedule
                 if other is not None and not other_sent:
                     other["swap_off"] = True
     if mine is None:
@@ -8448,13 +8487,13 @@ def cancel_approved_swap(chat_id, u, aid) -> None:
         theirs = _L_esc(_L_partner_shift(mine))  # worded in the other volunteer's own language when it is sent
         if other_sent and other.get("status") != "cancelled":
             rows = [[[_L(LATEST_CANCEL), f"latest:cancel:{other['ref']}"]]] if cancel_enabled() else []
-            _queue_say(mine["partner_chat"], _L(_S_BACK_OUT, name=name, shift=theirs) if SIMPLE else
+            _queue_say(mine["partner_chat"], _L(_S_BACK_OUT, name=_esc(_full_name(u).split(" ")[0]), shift=theirs, given=_L_esc(_L_req_shift(mine))) if SIMPLE else
                        _L(N("❌ {name} cancelled this swap before sending the form.\nYou are still marked off {shift}. "
                             "If you can come, tap ↩️ I can come after all."), name=name, shift=theirs),
                        rows + _L_MENU_ROW, tag=_sw_tag(aid, appr))
-            extra = f"⚠️ {_esc(mine.get('partner_name'))} is still marked off {p_shift}."
+            extra = _partner_cancel_line(_esc(mine.get('partner_name')), p_shift, _on_schedule(other) if SIMPLE and _on_schedule(other) != "yes" else True).strip()
         else:
-            _queue_say(mine["partner_chat"], _L(N("❌ {name} cancelled the swap. Your shift {shift} is unchanged."), name=name, shift=theirs)
+            _queue_say(mine["partner_chat"], _L(N("❌ {name} cancelled the swap. Your shift {shift} is unchanged."), name=_esc(_full_name(u).split(" ")[0]), shift=theirs)
                        if SIMPLE else
                        _L(N("❌ {name} cancelled this swap before sending the form.\nYour shift {shift} is unchanged."),
                           name=name, shift=theirs), _L_MENU_ROW, tag=_sw_tag(aid, appr))
@@ -8472,8 +8511,8 @@ def cancel_approved_swap(chat_id, u, aid) -> None:
         if extra:
             # The other volunteer's form already went through: something to put right on the schedule.
             _slot_open(owner_chat, aid, appr, "undo",
-                       [f"👤 {name} cancelled the swap before sending the form.", extra,
-                        f"🔴 If you already added anyone because of this swap, please remove them."])
+                       [f"👤 {name} cancelled the swap before their own shift was changed.", extra,
+                        f"👉 By hand: if you already added anyone because of this swap, please remove them. If not, just tap Done."])
     _refresh_post(owner_chat, aid, appr)
     _flush_group_outbox()
 
@@ -8562,7 +8601,7 @@ def _approved_unsent(u: dict) -> list:
         day = _parse_mdy(r.get("single_day"))
         if day is None or day < today or r.get("part_of_day") not in _PART_KEY:
             continue
-        if any(x is not r and x.get("swap_aid") == r["swap_aid"] and x.get("kind") == "absence"
+        if any(x is not r and x.get("swap_aid") == r["swap_aid"] and x.get("kind") == "absence" and x.get("ref") != (r.get("undoes") or 0)
                and not x.get("superseded") and x.get("status") in ("sent", "applied", "pending", "review")
                for x in u.get("requests") or []):
             continue  # this shift's form already went through: never "not sent yet" next to "Done"
@@ -8960,7 +8999,7 @@ def handle_approval_tap(group_chat, message_id, data, from_user) -> str:
         return f"Declined. {names} was told." if len(people) == 1 else f"Declined. {names} were told."
     _swap_deliver(v_chat, u, aid, rec, (LEAD_APPROVED, {"name": safe_who}))
     if rec.get("auto"):
-        return f"Approved. {names} was told. The schedule updates by itself." if " and " not in names else f"Approved. {names} were told. The schedule updates by itself."
+        return f"Approved. {names} {'were' if ' and ' in names else 'was'} told. A TO DO will follow here in a few minutes."
     return f"Approved. {names} got the form to send."
 
 
@@ -8990,6 +9029,8 @@ def _expire_swaps(chat_id, u, here: bool = True) -> None:
                     continue  # a form went through (or it was cancelled): not ours to close
                 for r in forms:
                     r["swap_off"] = True
+                if SIMPLE:
+                    _unhand(*forms)
             elif was != "pending":
                 continue
             rec["status"] = "expired"
@@ -10328,6 +10369,14 @@ def swap_undo(chat_id, u, ref) -> bool:
     if (back is None and old.get("status") != "cancelled") or done:
         _menu_with_note(chat_id, u, T("That absence is not cancelled."))
         return True
+    if SIMPLE and old.get("partner_chat") is not None:
+        with _req_lock:
+            other = _swap_partner_req(old)
+            gone = other is not None and other.get("status") == "cancelled"
+        if gone:  # both cancelled: there is no swap left to go back to
+            _menu_with_note(chat_id, u, T("❌ {name} cancelled too. Your shift {shift} is unchanged.",
+                                          name=_esc(str(old.get("partner_name") or T("the other volunteer")).split(" ")[0]), shift=_req_shift(old)))
+            return True
     reason = old.get("swap_reason") or f"SWAP: wants {old['swap']} instead."
     keep = {k: old[k] for k in ("swap_aid", "swap_owner", "partner_chat", "partner_name", "partner_shift",
                                 "partner_day", "partner_part", "partner_ref", "swap_who") if k in old}
@@ -10678,9 +10727,11 @@ def _swap_appr(req: dict):
 @english
 def _marked_line(status: str, shift: str) -> str:
     if status == "Applied":
-        return f"🔴 {shift} was marked off automatically."
+        return f"🟢 Already done automatically: {shift} is marked off."
     if status == "Pending":
         return f"🟡 {shift} will be marked off automatically when that month's schedule is loaded."
+    if status == "Late":
+        return f"👉 By hand: please mark off {shift}. It was saved, but that month's schedule has not taken it yet."
     if status == "NoAnswer":
         return f"⚠️ {shift}: the schedule did not answer. Please check it, and mark it by hand if it is not marked off."
     if status == "Check":
@@ -10699,11 +10750,14 @@ def _todo_text(a_chat, rec: dict) -> str:
         f = forms.get(p["key"])
         lines.append(_person_head(p))
         approved = _shift_text(p["day"], p["part"])
+        if p["key"] in (rec.get("had") or []) and f is not None:
+            lines.append(f"✅ Already done: {_esc(_take_text(p))}")
+            continue
         if f is None:
             lines.append(f"⚠️ No form received yet: still on {approved}. Do not add yet.")  # (r5: what the bot knows, not what they did)
             continue
         shift = _esc(f.get("shift") or approved)
-        lines += [f"🟢 Add: {_esc(_take_text(p))}", _marked_line(f.get("s"), shift)]
+        lines += [f"👉 By hand: please add {_esc(_take_text(p))}", _marked_line(f.get("s"), shift)]
         if f.get("shift"):
             lines.append(f"⚠️ The form says {shift}; the approved swap was {_esc(f.get('approved') or approved)}.")
     return "\n".join(lines)
@@ -10718,12 +10772,12 @@ def _slot_render(a_chat, aid, rec: dict, slot: str):
     by = _esc(cur.get("by") or "a coordinator")
     if slot == "todo":
         if state == "done":
-            return f"✅ <b>DONE by {by}</b> · {tail}", _done_undo(cur, f"appr:redo:{aid}")
+            return f"✅ <b>DONE by {by}</b> · added to the schedule, nothing left to do · {tail}", _done_undo(cur, f"appr:redo:{aid}")
         if state == "void":
             return f"❌ No longer needed: the swap was cancelled · {tail}", _NO_BUTTONS
         return _todo_text(a_chat, rec), kb([[("✅ Done, schedule updated", f"appr:done:{aid}")]])
     if state == "done":
-        return f"✅ <b>DONE by {by}</b> · schedule put back · {tail}", _done_undo(cur, f"appr:reput:{aid}")
+        return f"✅ <b>DONE by {by}</b> · swap undone, nothing left to do · {tail}", _done_undo(cur, f"appr:reput:{aid}")
     if state == "void":
         return f"❌ No longer needed: the swap is on again · {tail}", _NO_BUTTONS
     return ("⚠️ <b>TO DO · UNDO ON THE SCHEDULE</b>\n" + "\n".join(cur.get("lines") or []),
@@ -10753,13 +10807,26 @@ def _swap_form_in(req: dict, status: str, form_shift: str = "", approved: str = 
         return False
     owner, aid, appr, key = hit
     forms = appr.setdefault("forms", {})
+    before = forms.get(key) or {}
     forms[key] = {"s": status, "shift": form_shift, "approved": approved}
     appr.setdefault("forms_at", _utcnow().isoformat(timespec="seconds"))
     me_name = next((p["name"] for p in _swap_people(owner, appr) if p["key"] == key), None)
     late_half = bool(appr.get("back")) and appr["back"] != me_name  # the OTHER one took it back before this form came in
+    if SIMPLE and appr.get("back") == me_name and not req.get("undoes"):
+        # They had cancelled already: a result that came late never puts the swap back on.
+        me = next(p for p in _swap_people(owner, appr) if p["key"] == key)
+        forms.pop(key, None)
+        if status in ("Applied", "Check", "Pending"):
+            _slot_open(owner, aid, appr, "undo", [f"{_person_head(me)}: the form was answered after they cancelled. Please check that "
+                                                  f"{_esc(form_shift or _shift_text(me['day'], me['part']))} is back on."])
+        _group_outbox.append((None, "", None, {"refresh": aid}))
+        return True
     if SIMPLE and appr.get("back") == me_name and _other_took_back(owner, appr, key):
         appr["back"] = next(p["name"] for p in _swap_people(owner, appr) if p["key"] != key)  # both had cancelled; only one is back
     late_half = bool(appr.get("back")) and appr["back"] != me_name
+    if SIMPLE and not late_half and appr.get("status") == "approved" and before.get("s") == "NoAnswer" and (appr.get("todo") or {}).get("state") == "done":
+        _group_outbox.append((None, "", None, {"refresh": aid}))  # a coordinator did this one by hand already: not asked again
+        return True
     again = appr.get("back") == me_name and appr.get("status") == "approved"  # they undid their own cancel
     if not late_half:
         appr.pop("back", None)
@@ -10767,15 +10834,17 @@ def _swap_form_in(req: dict, status: str, form_shift: str = "", approved: str = 
     if late_half:
         me = next(p for p in _swap_people(owner, appr) if p["key"] == key)
         shift = _esc(form_shift or _shift_text(me["day"], me["part"]))
-        _slot_open(owner, aid, appr, "undo", [f"{_person_head(me)} sent the form, but this swap was cancelled.",
-                                              _marked_line(status, shift), "Please put it back on the schedule."])
+        if _off_lines(me, status, shift, "was cancelled"):
+            _slot_open(owner, aid, appr, "undo", _off_lines(me, status, shift, "was cancelled"))
     elif appr.get("status") != "approved":
         # The coordinator took the tap back (or the swap was closed) and the form was sent anyway.
         me = next(p for p in _swap_people(owner, appr) if p["key"] == key)
         shift = _esc(form_shift or _shift_text(me["day"], me["part"]))
-        _slot_open(owner, aid, appr, "undo", [f"{_person_head(me)} sent the form, but this swap is not approved.",
-                                              _marked_line(status, shift), "Please put it back on the schedule."])
+        if _off_lines(me, status, shift, "is not approved"):
+            _slot_open(owner, aid, appr, "undo", _off_lines(me, status, shift, "is not approved"))
     elif len(forms) >= (2 if appr.get("partner") else 1) or (appr.get("todo") or {}).get("state") in ("open", "done"):
+        if (appr.get("todo") or {}).get("state") == "done":
+            appr["had"] = [k for k in appr["todo"].get("keys") or [] if k != key]
         _slot_open(owner, aid, appr, "todo")
         undo = appr.get("undo") or {}
         if SIMPLE and undo.get("state") == "open" and len(forms) >= (2 if appr.get("partner") else 1):
@@ -10788,6 +10857,31 @@ def _swap_form_in(req: dict, status: str, form_shift: str = "", approved: str = 
     return True
 
 
+def _off_lines(me: dict, status: str, shift: str, why: str) -> list:
+    """The form of a swap that is off came back: what there is to put right (nothing, when nothing was changed)."""
+    if status in ("Applied", "Check"):
+        return [f"{_person_head(me)} is marked off {shift}, but this swap {why}.", "👉 By hand: please put it back on the schedule."]
+    if status == "Pending":
+        return [f"{_person_head(me)}: this swap {why}, but {shift} is saved and will be marked off when that month's schedule is loaded.",
+                "👉 By hand: please put it back on then."]
+    if status == "NoAnswer":
+        return [f"{_person_head(me)}: this swap {why}, and the schedule did not answer.", f"👉 By hand: please check that {shift} is not marked off."]
+    return [] if SIMPLE else [f"{_person_head(me)}: this swap {why}.", _marked_line(status, shift)]
+
+
+def _on_schedule(rec) -> str:
+    """Is this volunteer marked off because of their swap? "yes" / "no" / "saved" (month not loaded yet) / "way" (no answer yet)."""
+    if rec is None or rec.get("status") in ("cancelled", None) or (rec.get("status") == "opened" and not rec.get("rid")):
+        return "no"
+    if _left_by_hand(rec):
+        with _req_lock:
+            hit = _swap_appr(rec)
+            if hit is not None and (hit[2].get("todo") or {}).get("state") == "done":
+                return "yes"  # a coordinator marked it by hand
+        return "way" if rec.get("status") == "sent" else "no"
+    return {"pending": "saved", "sent": "way", "opened": "way"}.get(rec.get("status"), "yes")
+
+
 def _other_took_back(owner, appr: dict, key: str) -> bool:
     """The other volunteer had sent their form and cancelled it since. Caller holds _req_lock."""
     other = next((p for p in _swap_people(owner, appr) if p["key"] != key), None)
@@ -10796,7 +10890,8 @@ def _other_took_back(owner, appr: dict, key: str) -> bool:
     ref = appr.get("ref") if other["key"] == "a" else (appr.get("partner") or {}).get("ref")
     reqs = (users.get(other["chat"]) or {}).get("requests") or []
     req = next((r for r in reqs if ref and r.get("ref") == ref), None)
-    return req is not None and bool(req.get("undoes") or req.get("rid") or req.get("status") != "opened")
+    return req is not None and (req.get("status") == "cancelled" or _cancel_of(req) is not None) if SIMPLE else (
+        req is not None and bool(req.get("undoes") or req.get("rid") or req.get("status") != "opened"))
 
 
 def _swap_back_on(owner, appr: dict, key: str) -> None:
@@ -10820,19 +10915,20 @@ def _swap_back_on(owner, appr: dict, key: str) -> None:
         aid = req.get("swap_aid")
         if req.get("auto"):
             _auto_again(req)
-            _queue_say(other["chat"], spec + ["\n\n", _L(_AUTO_HOW)], _auto_rows(aid), form_aid=aid)
+            _queue_say(other["chat"], spec + ["\n\n", _L(_AUTO_HOW)], _auto_rows(aid), form_aid=aid, tag=_sw_tag(aid, appr))
             return
-        _queue_say(other["chat"], spec + ["\n\n", _L(_FINISH_HOW)], {"f": "form", "a": [_unsent_url(b, req), aid]}, form_aid=aid)
+        _queue_say(other["chat"], spec + ["\n\n", _L(_FINISH_HOW)], {"f": "form", "a": [_unsent_url(b, req), aid]}, form_aid=aid,
+                   tag=_sw_tag(aid, appr))
     else:
-        _queue_say(other["chat"], spec, _L_MENU_ROW)
+        _queue_say(other["chat"], spec, _L_MENU_ROW, tag=_sw_tag(req.get("swap_aid"), appr))
 
 
 @english
 def _took_back_lines(head: str, status: str, shift: str, take: str, extra: str = "") -> list:
     return [x for x in (f"{head} cancelled the swap.",
-                        f"🟢 Back on automatically: {shift}" if status == "Applied"
+                        f"🟢 Already back on (done automatically): {shift}" if status == "Applied"
                         else f"⚠️ Asked to come back on {shift}. Please check it by hand.",
-                        f"🔴 If you already added them to {take}, please remove them.", extra) if x]
+                        f"👉 By hand: if you already added them to {take}, please remove them. If not, just tap Done.", extra) if x]
 
 
 @english
@@ -10847,12 +10943,16 @@ def _swap_took_back(target: dict, status: str, extra: str = "") -> bool:
     me = next(p for p in _swap_people(owner, appr) if p["key"] == key)
     (appr.get("forms") or {}).pop(key, None)
     appr["back"] = me["name"]
+    appr.pop("had", None)
     appr.pop("undo_btn", None)
     todo = appr.get("todo") or {}
     if todo.get("state") == "open":
         todo["state"] = "void"
         for g, m in todo.get("posts") or []:
             _group_outbox.append((g, "", None, {"aid": aid, "slot": "todo", "edit": m}))
+    undo = appr.get("undo") or {}
+    if SIMPLE and undo.get("state") == "open":
+        undo["lines"] = [ln for ln in undo.get("lines") or [] for ln in ["\n".join(x for x in ln.split("\n") if _esc(me["name"]) not in x or x.startswith("👤"))] if ln]
     _slot_open(owner, aid, appr, "undo", _took_back_lines(_person_head(me), status, _esc(_req_shift(target)),
                                                           _esc(_take_text(me)), extra))
     _group_outbox.append((None, "", None, {"refresh": aid}))
@@ -10897,6 +10997,8 @@ def _slot_done(a_chat, aid, rec: dict, slot: str, from_user: dict, group_chat, m
         won = cur.get("state") == "open"
         if won:
             cur.update({"state": "done", "by": first, "done_at": _utcnow().isoformat(timespec="seconds")})
+            if slot == "todo":
+                cur["keys"] = list(rec.get("forms") or {})
             if SIMPLE and from_user.get("id") is not None:
                 cur["by_id"] = from_user["id"]
         state = cur.get("state")
@@ -11184,8 +11286,9 @@ def _form_submit(url: str) -> str:
         return "no"
     try:
         with web.open(req, timeout=30) as resp:
-            logger.info("A form was sent by the bot (HTTP %s)", resp.status)
-            return "ok"
+            taken = resp.geturl().endswith("/responses") and (resp.status == 201 or "json" in str(resp.headers.get("Content-Type") or "").lower())
+            logger.log(logging.INFO if taken else logging.ERROR, "A form was sent by the bot (HTTP %s%s)", resp.status, "" if taken else ", unexpected answer")
+            return "ok" if taken else "unknown"  # (a sign-in page or the like: the 20-minute check follows, never a second form)
     except urllib.error.HTTPError as exc:
         logger.error("The form was refused: HTTP %s", exc.code)
         return "no" if exc.code < 500 else "unknown"
@@ -11202,8 +11305,15 @@ def _auto_due(now):
             auto = r.get("auto") if isinstance(r, dict) else None
             if not auto or auto.get("s") != "wait" or r.get("status") != "opened" or r.get("rid") or r.get("swap_off") or r.get("gone") or r.get("superseded"):
                 continue
-            if any(x.get("kind") == "back_in" and r.get("ref") and x.get("cancels") == r["ref"] and not x.get("gone") for x in u.get("requests") or []):
-                continue  # they cancelled while it was on its way (and it was refused): never sent after that
+            if _cancel_of(r) is not None or any(x.get("kind") == "back_in" and r.get("ref") and x.get("cancels") == r["ref"] and not x.get("gone")
+                                                and now - (_created(x) or now) < datetime.timedelta(minutes=30) for x in u.get("requests") or []):
+                continue  # they cancelled while it was on its way (and it was refused): never sent after that. (A cancel screen that was
+                #           only looked at holds it for half an hour.)
+            hit = _swap_appr(r)
+            if hit is not None:
+                mine = next((p["name"] for p in _swap_people(hit[0], hit[2]) if p["key"] == hit[3]), None)
+                if hit[2].get("status") != "approved" or hit[2].get("back") and (hit[2]["back"] != mine or not r.get("undoes")):
+                    continue  # the other one cancelled while this form was being refused
             at, day = _when(auto.get("at")), _parse_mdy(r.get("single_day"))
             if at is None or now - at < AUTO_HOLD or r.get("swap_aid") in held or day is None or day < _today() or r.get("part_of_day") not in _PART_KEY:
                 continue
@@ -12232,7 +12342,7 @@ def _show_entries(group) -> list:
                 if aid is not None:
                     out.append((mark, _show_label(_appr_index.get(aid), rec), f"appr:show:{aid}"))
         for _at, _msg, _tail, it in _open_gitems(group):
-            title = " ".join(str(it.get("title") or "").split()) or "TO DO"
+            title = re.sub(r"^\W*TO DO · ", "", " ".join(str(it.get("title") or "").split())) or "TO DO"
             first = _short_line(next((str(x) for x in it.get("lines") or [] if str(x).strip()), ""))
             out.append(("📝", (title.upper() if title[0].isalnum() else title)[:40] + (f" · {first}" if first else ""),
                         f"appr:gshow:{it.get('id')}"))
@@ -13014,6 +13124,14 @@ def _word_typed(chat_id, u, text, from_user) -> bool:
         return False  # (after a report "cancel" means that absence: _absence_typed)
     if text.strip() == "?" or words & _WORDS_MENU or text.strip().lower() == T_dyn(_CMD_MENU).lower():
         return handle_command(chat_id, u, "/start", from_user) is not False
+    if step in _IDLE_STEPS and step != "trade_answer":
+        said = {" ".join(re.sub(r"[^\w\s]", " ", w).split()) for w in words | {_norm(text)}}
+        plain = lambda b: " ".join(re.sub(r"[^\w\s]", " ", _norm(b)).split())  # noqa: E731 (the button's own words, typed)
+        for data, known in (("entry:swap", {"swap", "swap shift", "swap my shift", "swap shifts", plain(T_dyn(MENU_SWAP))} if SWAP_ENABLED else set()),
+                            ("mine:list", {"my absences", "my absence", "absences", plain(T_dyn(MENU_MINE))})):
+            if said & known:
+                handle_callback(chat_id, u, data, from_user)
+                return True
     if words & _WORDS_BACK and step != "swap_who":  # (there "back" is understood already)
         if step in _BACK_AT:
             handle_callback(chat_id, u, _BACK_AT[step], from_user)
@@ -14004,7 +14122,7 @@ def _open_forms(u: dict) -> list:
             continue
         if r.get("swap") or r.get("swap_aid"):
             if (not SWAP_ENABLED or not r.get("swap_aid") or r.get("kind") != "absence" or r.get("part_of_day") not in _PART_KEY
-                    or any(x is not r and x.get("swap_aid") == r["swap_aid"] and x.get("kind") == "absence"
+                    or any(x is not r and x.get("swap_aid") == r["swap_aid"] and x.get("kind") == "absence" and x.get("ref") != (r.get("undoes") or 0)
                            and not x.get("superseded") and x.get("status") in ("sent", "applied", "pending", "review")
                            for x in reqs)):
                 continue
@@ -14201,12 +14319,30 @@ def _fc_act_simple(what: str, chat, u: dict, rec: dict) -> bool:
     return True
 
 
+def _cancel_of(rec: dict) -> "dict | None":
+    """The cancel form of this request that was really sent (not only opened)."""
+    mine = (users.get(_ref_index.get(rec.get("ref"))) or {}).get("requests") or []
+    return next((x for x in mine if x.get("kind") == "back_in" and rec.get("ref") and x.get("cancels") == rec["ref"] and not x.get("gone")
+                 and (x.get("status") != "opened" or x.get("rid") or (x.get("fc") or {}).get("claimed"))), None)
+
+
 def _no_answer(rec: dict) -> bool:
     """The bot sent an approved swap's form and the flow never answered: the coordinators get the swap's ordinary TO DO
     ("please check it by hand"). The volunteer is told nothing new: "approved, nothing to do" is still true, and "Your swap
     is done" comes when a coordinator taps Done. False: nobody to hand it to."""
     with _req_lock:
         hit = _swap_appr(rec)
+        if hit is not None and any(m and m is not True for _g, m in _posts(hit[2])):
+            owner, aid, appr, key = hit
+            me = next(p for p in _swap_people(owner, appr) if p["key"] == key)
+            if _cancel_of(rec) is not None or appr.get("back") == me["name"] and not rec.get("undoes"):
+                rec["hand"] = True
+                return True  # they cancelled it since: the cancel has its own result and its own TO DO
+            if appr.get("status") != "approved" or appr.get("back") and (appr["back"] != me["name"] or not rec.get("undoes")):
+                rec["hand"] = True
+                _slot_open(owner, aid, appr, "undo", _off_lines(me, "NoAnswer", _esc(_shift_text(me["day"], me["part"])), "was cancelled"))
+                _flush_group_outbox()
+                return True
         if hit is None or hit[2].get("status") != "approved" or not any(m and m is not True for _g, m in _posts(hit[2])):
             return False
         rec["hand"] = True
@@ -14220,9 +14356,14 @@ def _no_answer(rec: dict) -> bool:
 def _unhand(*recs) -> None:
     """The swap is off: the coordinators must not send its form any more."""
     for r in recs:
-        key = ((r or {}).get("auto") or {}).pop("key", None)
-        if key:
-            _group_todo_close(key, "The swap was cancelled. Please don't send the form.")
+        if not isinstance(r, dict) or not r.get("ref"):
+            continue
+        keys = {(r.get("auto") or {}).pop("key", None)}
+        with _req_lock:  # (also one whose Done was taken back, and one of an older build)
+            keys |= {it.get("key") for it in _cs("items").values() if isinstance(it, dict) and it.get("state") == "open"
+                     and (str(it.get("key") or "").startswith(f"form-send:{r['ref']}:") or it.get("key") in (f"form-missing:{r['ref']}", f"pending:{r['ref']}"))}
+        for key in keys - {None}:
+            _group_todo_close(key, "The swap was cancelled. Please don't send the form." if str(key).startswith("form-send:") else "It was cancelled.")
 
 
 def on_group_todo_done(key: str, _by) -> None:
@@ -14284,6 +14425,8 @@ def _fc_act(what: str, chat, u: dict, rec: dict, stamp: str) -> None:
               [[[_L(REPORT_NEW), "change:new"]], [[_L(N("❌ No new dates")), f"change:none:{ref}"]]], key=f"c2:{ref}")
     elif what == "c2close":
         _tell(chat, _L(_C2_FINAL, when=_fc_when(chat, rec)), {"f": "menu"}, key=f"c2x:{ref}", quiet=True)
+    elif what == "pending" and SIMPLE and _late_swap(rec):
+        pass  # the swap's own TO DO says it
     elif what == "pending":
         told = _group_todo(u.get("side"), "⚠️ TO DO · SAVED BUT NOT ON THE SCHEDULE", _todo_lines(u, rec) + [
             "The form was saved because that month's schedule was not ready. It is still not applied. "
@@ -14292,6 +14435,18 @@ def _fc_act(what: str, chat, u: dict, rec: dict, stamp: str) -> None:
             rec["pend_told"] = bool(told)
         _owner_alert("pending-stale", "A saved form is still waiting for its month's schedule. "
                                       "Please check that the schedule file exists and that the nightly replay ran.")
+
+
+def _late_swap(rec: dict) -> bool:
+    """A saved swap whose day is near, and its TO DO is still open: that TO DO now asks to mark it by hand (never a second one)."""
+    with _req_lock:
+        hit = _swap_appr(rec) if rec.get("swap_aid") else None
+        if hit is None or hit[2].get("status") != "approved" or hit[2].get("back") or (hit[2].get("todo") or {}).get("state") not in ("open", None) or not (hit[2].get("forms") or {}).get(hit[3]):
+            return False
+        hit[2]["forms"][hit[3]]["s"] = "Late"
+        _slot_open(hit[0], hit[1], hit[2], "todo")
+    _flush_group_outbox()
+    return True
 
 
 def _slow_items(u: dict, now) -> list:
@@ -14307,7 +14462,8 @@ def _slow_items(u: dict, now) -> list:
         if not isinstance(r, dict):
             continue
         first, last = _rec_dates(r)
-        if r.get("status") == "pending" and not r.get("pend_esc") and first is not None and last >= today:
+        if r.get("status") == "pending" and not r.get("pend_esc") and first is not None and last >= today and not (
+                SIMPLE and (_cancel_of(r) is not None or r.get("swap") and _swap_is_off(r) or r.get("kind") == "back_in" and _of_swap(r))):
             base = _when(r.get("res_at")) or _created(r)
             if (first - today).days <= PENDING_NEAR_DAYS or (base is not None and now - base >= PENDING_STALE):
                 out.append(("pending", r))

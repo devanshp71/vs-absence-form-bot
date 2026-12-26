@@ -605,8 +605,8 @@ GU = {
         "ઘણી વાર થઈ ગઈ. ચાલો, ફરીથી શરૂ કરીએ.",
     "That calendar is old. Let's start again.":
         "એ કેલેન્ડર જૂનું છે. ચાલો, ફરીથી શરૂ કરીએ.",
-    "I didn't understand that. Please tap what you need:":
-        "મને સમજાયું નહીં. તમારે જે કરવું હોય તે બટન દબાવો:",
+    "I didn't understand that. Please tap a button.":
+        "મને સમજાયું નહીં. નીચેનું કોઈ એક બટન દબાવો.",
     "Tap it on the calendar, or type it like: <b>Dec 26</b>":
         "કેલેન્ડરમાં તારીખ દબાવો, અથવા આ રીતે લખો: <b>26 ડિસે</b>",
     "I didn't understand that date. Tap it on the calendar, or type it like: <b>Dec 26</b>":
@@ -655,6 +655,8 @@ GU = {
         "આ રજા પહેલેથી નોંધાયેલી છે: {when}.",
     "You already reported {when}. Nothing more to do.":
         "આની જાણ તમે પહેલેથી કરી દીધી છે: {when}. તમારે હવે કશું કરવાનું નથી.",
+    "🟡 <b>Swap not cancelled yet:</b> {when}":
+        "🟡 <b>અદલાબદલી હજી રદ થઈ નથી:</b> {when}",
     "🟡 <b>Not finished:</b> you can come {when}":
         "🟡 <b>હજી અધૂરું છે:</b> તમે આવશો, {when}",
     "🟡 <b>Not finished:</b> {when}":
@@ -663,6 +665,10 @@ GU = {
         "🟡 <b>ફોર્મની રાહ જોવાય છે:</b> તમે આવશો · {when}",
     "🟡 <b>Waiting for the form:</b> {when}":
         "🟡 <b>ફોર્મની રાહ જોવાય છે:</b> {when}",
+    "❌ Finish cancelling":
+        "❌ રદ કરવાનું પૂરું કરો",
+    "🔁 Keep my swap":
+        "🔁 અદલાબદલી ચાલુ રાખો",
     "👉 Open form and press Submit · {when}":
         "👉 ફોર્મ ખોલો {when}",
     "❌ Forget it · {when}":
@@ -711,8 +717,8 @@ GU = {
         "👉 નીચે દબાવો, એમને પસંદ કરો, પછી <b>Send</b> દબાવો.",
     "👉 Tap <b>✅ Finish</b>, then press <b>Submit</b> on the form.":
         "👉 <b>✅ પૂરું કરો</b> દબાવો, પછી ફોર્મમાં <b>Submit</b> દબાવો.",
-    "❌ {name} cancelled the swap.\nIf you can come {shift}, tap <b>↩️ I can come after all</b>.":
-        "❌ {name} તરફથી અદલાબદલી રદ થઈ.\nતમે આવી શકો ({shift}), તો <b>↩️ હવે હું આવીશ</b> દબાવો.",
+    "❌ {name} cancelled the swap.\n🔴 Please don't come {given}.\nIf you can come {shift}, tap <b>↩️ I can come after all</b>.":
+        "❌ {name} તરફથી અદલાબદલી રદ થઈ.\n🔴 આ શિફ્ટમાં ન આવશો: {given}\nતમે આવી શકો ({shift}), તો <b>↩️ હવે હું આવીશ</b> દબાવો.",
     "⚠️ <b>Your swap is NOT sent yet</b>, but I'll keep trying. If your shift is soon, please call a coordinator.":
         "⚠️ <b>તમારી અદલાબદલી હજી મોકલાઈ નથી</b>, પણ હું પ્રયત્ન ચાલુ રાખીશ. શિફ્ટ નજીકમાં હોય તો કો-ઓર્ડિનેટરને ફોન કરો.",
     "🎉 <b>Your swap is approved.</b>":
@@ -767,6 +773,8 @@ GU = {
         "👥 કોની સાથે: {name}",
     "Please tap ✅ Yes or ❌ No above.":
         "ઉપર ‘✅ હા’ અથવા ‘❌ ના’ દબાવો.",
+    "👇 Please tap a day.":
+        "👇 નીચેનો કોઈ એક દિવસ દબાવો.",
     "You already asked {name} about {shift}. Wait for their answer, or cancel that swap first.":
         "આ શિફ્ટ માટે તમે {name} ને પૂછી ચૂક્યા છો: {shift}. એમના જવાબની રાહ જુઓ, અથવા પહેલાં એ અદલાબદલી રદ કરો.",
     "You already have a swap for {shift}.":
@@ -1003,6 +1011,8 @@ GU = {
         "ભલે, અદલાબદલી નહીં થાય. કશો ફેરફાર થયો નથી.",
     "❌ {name} can't swap for {shift}. Your shift is unchanged.":
         "❌ {shift}: અદલાબદલી માટે {name} તરફથી ના આવી. તમારી શિફ્ટ એ જ રહેશે.",
+    "❌ {name} cancelled too. Your shift {shift} is unchanged.":
+        "❌ {name} તરફથી પણ રદ થયું છે. તમારી શિફ્ટ એ જ રહેશે: {shift}",
     "<b>Undoing your cancel:</b> this puts your swap back.":
         "<b>અદલાબદલી ફરીથી ચાલુ કરવી:</b> આનાથી તમારી રદ કરેલી અદલાબદલી પાછી આવશે.",
     "🔁 {give} → {take}":
