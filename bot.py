@@ -7767,7 +7767,8 @@ def _swap_cal_markup(u, year, month) -> dict:
     "Back" under it stay there when the volunteer turns the page."""
     if SIMPLE:
         rows = kb(_day_rows(u, year, month))["inline_keyboard"]
-        nav = ([(T_dyn(BACK), "swwant:backday")] if u.get("step") == "swap_want_day" else [_menu_btn()])
+        nav = ([(T_dyn(BACK), "swwant:backday")] if u.get("step") == "swap_want_day"
+               else ([(T_dyn(BACK), "entry:swap")] if u.get("_calm") else []) + [_menu_btn()])  # Back: the short list of days again
         return {"inline_keyboard": rows + kb([nav])["inline_keyboard"]}
     rows = build_calendar_kb(year, month)["inline_keyboard"]
     sw = u.get("_swap") or {}
@@ -12572,6 +12573,8 @@ def _resend_step(chat_id, u: dict, step) -> bool:
         last = next((r for r in u.get("requests") or [] if ref and r.get("ref") == ref), None)
         if tracking_enabled() and (last is None or last.get("status") != "opened"):
             return False  # that form already went through (or is gone): nothing is open
+        if SIMPLE and last is not None and _form_over(u, ref):
+            return False  # "No, forget it" was tapped on the reminder: the menu, not that form again
         _send_confirm(chat_id, u, ref)  # the same request and the same link, never a second one
     elif step == "mine":
         show_my_absences(chat_id, u)
@@ -12687,6 +12690,34 @@ def handle_command(chat_id, u, text, from_user):
     return False
 
 
+# Typed at any question of an absence or a swap (Dec 26: "Menu" typed at a swap question got "Please tap a date on the calendar").
+_WORDS_MENU = {"menu", "main menu", "home", "start", "start over", "restart", "help", "?", "hi", "hello", "hey", "stop", "exit", "quit",
+               "cancel", "never mind", "nevermind", "jsn", "jai swaminarayan", "jay swaminarayan"}
+_WORDS_BACK = {"back", "go back"}
+_BACK_AT = {"swap_give_part": "swgive:back", "swap_want_day": "swwant:backday", "swap_want_part": "swwant:back",
+            "swap_how": "swhow:back", "swap_who": "back", "swap_ok": "swok:back"}
+_TYPED_STEPS = set(_BACK_AT) | {"swap_give_day", "sickday", "sickpart", "single_day", "first_day", "last_day", "part_of_day", "time_text", "early", "early_day"}
+
+
+def _word_typed(chat_id, u, text, from_user) -> bool:
+    """"Menu" and "Back" typed do what the buttons do, at every question."""
+    step = u.get("step")
+    if not SIMPLE or step not in _TYPED_STEPS or not has_profile(u) or "_np" in u:
+        return False
+    words = {_norm(w).strip(" .!/") for w in (text, to_latin(text))}
+    if text.strip() == "?" or words & _WORDS_MENU or text.strip().lower() == T_dyn(_CMD_MENU).lower():
+        return handle_command(chat_id, u, "/start", from_user) is not False
+    if words & _WORDS_BACK and step != "swap_who":  # (there "back" is understood already)
+        if step in _BACK_AT:
+            handle_callback(chat_id, u, _BACK_AT[step], from_user)
+        elif _back_to(u):
+            handle_callback(chat_id, u, f"goback:{step}", from_user)
+        else:
+            handle_command(chat_id, u, "/start", from_user)
+        return True
+    return False
+
+
 def handle_text(chat_id, u, text, from_user):
     if text.strip().lower() == "profile":
         text = "/profile"
@@ -12785,6 +12816,8 @@ def handle_text(chat_id, u, text, from_user):
             _back_to_menu(chat_id, u)
             return
         u["step"] = step = "entry"
+    if _word_typed(chat_id, u, text, from_user):
+        return
     if _absence_typed(chat_id, u, text, step):  # absence / cancel / undo screens
         return
     if step in ("single_day", "first_day", "last_day"):
