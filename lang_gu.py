@@ -787,6 +787,8 @@ GU = {
         "❌ {name} તરફથી આ અદલાબદલી રદ થઈ. એમણે ફોર્મ મોકલ્યું ન હતું.\nતમારી આ રજા હજી ચાલુ છે: {shift}. આવી શકો તો ‘↩️ હવે હું આવીશ’ દબાવો.",
     "❌ {name} cancelled this swap before sending the form.\nYour shift {shift} is unchanged.":
         "❌ {name} તરફથી આ અદલાબદલી રદ થઈ. એમણે ફોર્મ મોકલ્યું ન હતું.\nતમારી શિફ્ટ એ જ રહેશે: {shift}",
+    "📤 Send the question to them":
+        "📤 એમને સવાલ મોકલો",
     "🟡 Swap not approved yet: {swap}":
         "🟡 અદલાબદલી હજી મંજૂર થઈ નથી: {swap}",
     "⚠️ Swap <b>NOT sent yet</b>, I'll keep trying: {swap}":
@@ -805,6 +807,8 @@ GU = {
         "🟡 અદલાબદલી · કો-ઓર્ડિનેટરનો જવાબ બાકી: {swap}",
     "{mine} ↔ {theirs}":
         "{mine} ↔ {theirs}",
+    "🟡 <b>Your swap question was not opened yet:</b> {shift}":
+        "🟡 <b>તમારો અદલાબદલીનો સવાલ હજી ખૂલ્યો નથી:</b> {shift}",
     "🟡 Swap waiting for {name}: {swap}":
         "🟡 અદલાબદલી · {name} નો જવાબ બાકી: {swap}",
     "🟡 Swap waiting for the other volunteer: {swap}":
@@ -889,8 +893,6 @@ GU = {
         "👥 બીજા કોઈની સાથે",
     "⏳ Keep waiting":
         "⏳ જવાબની રાહ જોઈશ",
-    "📤 Send the question to them":
-        "📤 એમને સવાલ મોકલો",
     "Tap the button below, choose the volunteer you're swapping with, <b>then press Send ➤</b>. Nothing is sent until you press Send. They only have to answer <b>Yes</b> or <b>No</b>.":
         "નીચેનું બટન દબાવો, જેમની સાથે અદલાબદલી કરવી છે તે સ્વયંસેવકને પસંદ કરો, <b>પછી મોકલવાનું બટન ➤ દબાવો</b>. એ બટન દબાવો નહીં ત્યાં સુધી કશું મોકલાશે નહીં. એમણે ફક્ત <b>હા</b> કે <b>ના</b> કહેવાનું છે.",
     "Ask the other volunteer to send this to this bot:\n<code>/trade {code}</code>":
@@ -1119,8 +1121,6 @@ GU = {
         "⚠️ તમારું ફોર્મ મને મળ્યું નથી: {when}. કો-ઓર્ડિનેટરને ફોન કરો.",
     "⚠️ <b>You cancelled {when}.</b> Will you be away on another day?":
         "⚠️ <b>તમે આ રજા રદ કરી છે: {when}.</b> બીજા કોઈ દિવસે નહીં અવાય?",
-    "🟡 <b>Your swap question was not opened yet:</b> {shift}":
-        "🟡 <b>તમારો અદલાબદલીનો સવાલ હજી ખૂલ્યો નથી:</b> {shift}",
     "🟡 Nobody has opened your swap question for {shift} yet. It is only sent once you press Send ➤ in their chat.":
         "🟡 તમારી અદલાબદલીનો સવાલ હજી કોઈએ ખોલ્યો નથી: {shift}. એમની ચેટ ખોલીને મોકલવાનું બટન ➤ દબાવો ત્યારે જ એ મોકલાય છે.",
     "Thank you. I have not received it yet. If it has not reached me in {n} minutes, I will tell the coordinators so nobody misses it.":
