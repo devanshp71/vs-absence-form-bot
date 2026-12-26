@@ -1636,12 +1636,33 @@ _gone = collections.deque(maxlen=200)  # messages just taken away: a tap on one 
 KEEP_MESSAGES = os.environ.get("KEEP_MESSAGES", "1").strip() not in ("0", "false", "no", "off")
 
 
-def _delete_message(chat_id, mid) -> bool:
+_POINTS = ("👉",)
+
+
+def _without_hint(text: str, done: bool) -> str:
+    """What stays of an older screen: no "👉 Tap ..." for a button that is gone; done (its form came back): no question either."""
+    lines = text.split("\n")
+    if done and lines and any(lines[0].endswith(q) for q in (i18n.GU.get("<b>Is this right?</b>") or "?!", "<b>Is this right?</b>")):
+        lines = lines[1:]
+    lines = [x for x in lines if not x.startswith(_POINTS)]
+    return "\n".join(lines).strip()
+
+
+def _delete_message(chat_id, mid, done: bool = False) -> bool:
     """An older message is over. True: nothing on it can be tapped any more."""
     if not mid:
         return False
     try:
-        if KEEP_MESSAGES:
+        u = users.get(chat_id) or {}
+        with _req_lock:
+            old = (u.get("_hints") or {}).pop(str(mid), "") if KEEP_MESSAGES else ""
+        short = _without_hint(old, done) if old else ""
+        if short and short != old:
+            result = call("editMessageText", {"chat_id": chat_id, "message_id": mid, "text": _tag(short), "parse_mode": "HTML",
+                                              "reply_markup": {"inline_keyboard": []}})
+            if isinstance(result, dict) and "not modified" in str(result.get("description") or ""):
+                result = {"ok": True}
+        elif KEEP_MESSAGES:
             result = call("editMessageReplyMarkup", {"chat_id": chat_id, "message_id": mid, "reply_markup": {"inline_keyboard": []}})
             if isinstance(result, dict) and any(w in str(result.get("description") or "") for w in ("not modified", "can't be edited")):
                 result = {"ok": True}  # (it had no buttons, or it carried a key under the message box: nothing on it to tap)
@@ -1673,6 +1694,13 @@ def _chat_note(chat_id, u: dict, mid, markup, text: str) -> None:
     mine = getattr(_out, "turn", None) == chat_id
     datas = [str(b.get("callback_data") or "") for row in (markup or {}).get("inline_keyboard") or [] for b in row if isinstance(b, dict)]
     asks = next((d.split(":")[-1] for d in datas if d.startswith("trade:yes:")), "")
+    with _req_lock:
+        hints = u.setdefault("_hints", {})  # (the words of the screens that point at a button: see _without_hint)
+        hints.pop(str(mid), None)
+        if KEEP_MESSAGES and any(x.startswith(_POINTS) for x in text.split("\n")):
+            hints[str(mid)] = text
+        for key in list(hints)[:-6]:
+            del hints[key]
     if mine:
         _out.fresh = mid
         # (a menu with a sentence on top is no plain menu: that sentence may be the only place that says it)
@@ -1681,6 +1709,8 @@ def _chat_note(chat_id, u: dict, mid, markup, text: str) -> None:
     else:
         how = "good" if text.startswith(("✅", "🎉")) else "must"
     was = u.setdefault("_chat", [])
+    if not mine:
+        how = next((e[1] for e in was if e[0] == mid), how)  # (only put into the other language: a menu stays a menu)
     lst = [e for e in was if e[0] != mid]
     gone = [] if mine or u.get("step") not in (None, "", "entry", "mine") else [e[0] for e in lst if e[1] == "idle"]
     lst.append([mid, how, asks])
@@ -1783,7 +1813,7 @@ def _drop_form_screen(chat_id, ref, keep=None) -> None:
             if key in tags:
                 mids.append(tags.pop(key))
     for mid in dict.fromkeys(m for m in mids if m != keep or keep is None):
-        _delete_message(chat_id, mid)
+        _delete_message(chat_id, mid, done=True)
     _sweep_forms(chat_id, u, coming=True)
 
 
@@ -1854,7 +1884,10 @@ def _who_kb_gone(chat_id, markup):
     if not markup:
         return remove_kb()
     with use_lang(lang_for(chat_id)):
-        line = T_dyn(_OK_LINE)
+        sw = u.get("_swap") if KEEP_MESSAGES and isinstance(u.get("_swap"), dict) else {}
+        chosen = (sw.get("who") or [None])[0]
+        who = _full_name(users[chosen]) if chosen in users else sw.get("who_name") if sw.get("who") else ""
+        line = "👥 " + html.escape(str(who), quote=False) if who else T_dyn(_OK_LINE)
     result = call("sendMessage", dict({"chat_id": chat_id, "text": _tag(line), "parse_mode": "HTML", "reply_markup": remove_kb()},
                                       **({"disable_notification": True} if SIMPLE else {})))
     if isinstance(result, dict) and result.get("ok"):
@@ -4721,6 +4754,22 @@ def _already_answered(u: dict, kind, first, last, part) -> bool:
         for r in u.get("requests") or [])
 
 
+def _late_off(u: dict, first, last, part: str) -> None:
+    """An approved swap was cancelled and the cancel came back first; only now the form the bot had sent for it was put on
+    the schedule: they may stand there as off although they come. The coordinators look, once. Caller holds _req_lock."""
+    reqs = u.get("requests") or []
+    for r in reqs:
+        if (r.get("kind") == "absence" and r.get("swap_aid") and r.get("status") == "cancelled" and not r.get("rid") and (r.get("auto") or {}).get("s") == "sent"
+                and r.get("first") == first.isoformat() and r.get("last") == last.isoformat() and last >= _today()
+                and (not part or not r.get("part_of_day") or r.get("part_of_day") == part) and not r.get("late_told")):
+            back = next((x for x in reversed(reqs) if x.get("kind") == "back_in" and x.get("cancels") == r.get("ref")), None)
+            if back is not None:
+                r["late_told"] = True
+                say = _g_item(u, back, "check")
+                _group_todo(u.get("side"), say["title"], say["lines"], f"form-missing:{back['ref']}", say)
+            return
+
+
 @english
 def apply_phone_result(payload: dict) -> bool:
     if len(_digits(payload.get("phone"))) < 10:
@@ -4815,6 +4864,8 @@ def apply_phone_result(payload: dict) -> bool:
                                 if r.get("kind") == kind and r.get("rid") and r.get("first") == first.isoformat()
                                 and r.get("last") == last.isoformat()
                                 and (not part or not r.get("part_of_day") or r.get("part_of_day") == part)), None)
+                    if SIMPLE and status == "Applied" and kind == "absence":
+                        _late_off(users[owners[0]], first, last, part)
                     if old is not None and not old.get("again_told"):
                         old["again_told"] = True
                         if not SIMPLE:
