@@ -1080,7 +1080,26 @@ def _tg_post(method: str, body: bytes, timeout) -> tuple:
     raise OSError("no connection")
 
 
+# A message's buttons are exactly as wide as its text, so under a short question ("What do you need?") they were small
+# targets for a thumb. A short text gets blanks at its end: the buttons are then nearly as wide as the phone.
+WIDE_ENOUGH = 30  # letters
+_BLANK, _BLANK_END = "\u2002", "\u2800"  # the second one is not a space for Telegram, which cuts spaces at the end
+
+
+def _widen(method: str, payload: dict) -> dict:
+    markup, text, chat = payload.get("reply_markup"), payload.get("text"), payload.get("chat_id")
+    if not (SIMPLE and method in ("sendMessage", "editMessageText") and isinstance(text, str) and isinstance(chat, int) and chat > 0
+            and isinstance(markup, dict) and markup.get("inline_keyboard")):
+        return payload
+    text = text.rstrip(_BLANK + _BLANK_END)
+    lines = [html.unescape(re.sub(r"<[^>]+>", "", ln)) for ln in text.split("\n")]
+    if max(map(len, lines)) >= WIDE_ENOUGH:
+        return payload
+    return dict(payload, text=text + _BLANK * (WIDE_ENOUGH - len(lines[-1])) + _BLANK_END)
+
+
 def call(method: str, payload: dict, timeout: int = 15) -> dict:
+    payload = _widen(method, payload)
     try:
         status, body = _tg_post(method, json.dumps(payload).encode(), timeout)
         if 200 <= status < 300:
@@ -12741,6 +12760,8 @@ def handle_text(chat_id, u, text, from_user):
             # back first, a typed number can have a typo.
             u["_guess_phone"] = phone
             ask_phone_check(chat_id, u)
+        elif SIMPLE and "_np" in u and text.strip().lower() in ("menu", "/menu", T_dyn(_CMD_MENU).lower()):
+            cancel_profile_change(chat_id, u)  # changing the details: "Menu" leaves it, like the ❌ Cancel key
         else:
             send_message(chat_id, T_dyn(PHONE_HELP), _phone_kb(u))
         return
