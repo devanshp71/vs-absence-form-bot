@@ -13445,6 +13445,23 @@ def _dispatch_update(update: dict):
             return _dispatch_inner(update)
         finally:
             _turn_end(chat["id"], was)
+            if "callback_query" not in update:
+                _wipe_word(chat["id"], msg)
+
+
+def _wipe_word(chat_id, msg: dict) -> None:
+    """A key under the message box ("⬅️ Back") is posted by Telegram as if the volunteer had typed it. Once it is answered,
+    that bubble goes away again; "Menu", "Hi" and the like typed by hand too. Everything else they write stays."""
+    text, mid = msg.get("text"), msg.get("message_id")
+    if not isinstance(text, str) or not isinstance(mid, int) or len(text) > 40 or not has_profile(users.get(chat_id) or {}):
+        return
+    letters = lambda x: "".join(ch for ch in str(x or "").lower() if ch.isalpha() or unicodedata.category(ch).startswith("M"))  # noqa: E731
+    known = {letters(w) for w in _WORDS_MENU | _WORDS_BACK} | {letters(f(w)) for w in (BACK, CANCEL_TEXT, _CMD_MENU) for f in (str, lambda w: i18n.GU.get(w) or w)}
+    if letters(text) in known - {""}:
+        try:
+            call("deleteMessage", {"chat_id": chat_id, "message_id": mid})
+        except Exception:  # noqa: BLE001 -- only tidying up
+            logger.exception("Could not remove a typed word")
 
 
 def _dispatch_inner(update: dict):
