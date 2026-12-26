@@ -1431,7 +1431,9 @@ def _out_edit(chat_id, message_id) -> None:
 
 def _tap_begin(chat_id, message_id=None) -> None:
     _out.box = {"chat": chat_id, "ok": 0, "bad": 0, "edited": set()}
-    if SIMPLE and message_id and (users.get(chat_id) or {}).get("_last_mid") == message_id:
+    u = users.get(chat_id) or {}
+    news = KEEP_MESSAGES and any(e[0] == message_id and e[1] != "me" and e[1] != "idle" and not e[2] for e in u.get("_chat") or [])
+    if SIMPLE and message_id and u.get("_last_mid") == message_id and not news:  # (news they were sent stays: the answer goes under it)
         _out.box["mid"] = _out.box["was"] = message_id  # the newest message in the chat: it can become the answer
 
 
@@ -1627,11 +1629,22 @@ def _sweep_all_forms() -> None:
 _gone = collections.deque(maxlen=200)  # messages just taken away: a tap on one must not try to change it
 
 
+# Owner, Dec 26, 11:19: "it's weird when stuff disappears". Nothing the volunteer or the group has seen is deleted any more:
+# an older message stays where it is and only loses its buttons. KEEP_MESSAGES=0 in Railway: deleted, as in v4.4.
+KEEP_MESSAGES = os.environ.get("KEEP_MESSAGES", "1").strip() not in ("0", "false", "no", "off")
+
+
 def _delete_message(chat_id, mid) -> bool:
+    """An older message is over. True: nothing on it can be tapped any more."""
     if not mid:
         return False
     try:
-        result = call("deleteMessage", {"chat_id": chat_id, "message_id": mid})
+        if KEEP_MESSAGES:
+            result = call("editMessageReplyMarkup", {"chat_id": chat_id, "message_id": mid, "reply_markup": {"inline_keyboard": []}})
+            if isinstance(result, dict) and any(w in str(result.get("description") or "") for w in ("not modified", "can't be edited")):
+                result = {"ok": True}  # (it had no buttons, or it carried a key under the message box: nothing on it to tap)
+        else:
+            result = call("deleteMessage", {"chat_id": chat_id, "message_id": mid})
     except Exception:  # noqa: BLE001 -- tidying never stops a message
         logger.exception("could not take a message away")
         return False
@@ -1817,6 +1830,8 @@ def _tap_end(chat_id, cq: dict) -> None:
         return  # nothing is out yet (it waits in the queue): the buttons stay, never a message with nothing to tap
     if (box.get("was") or (box.get("echo") and box["echo"] == tapped)) and box["ok"] and _delete_message(chat_id, tapped):
         return  # the answer had to be a new message: the tapped question does not stay above it
+    if SIMPLE and KEEP_MESSAGES and not str(cq.get("data") or "").startswith(("cal:", "fc:yes:")) and _delete_message(chat_id, tapped):
+        return  # (what they were told stays as it was, without its buttons and without "You chose: 🏠 Menu")
     _collapse_tapped(chat_id, cq)
 
 
@@ -2233,7 +2248,7 @@ def save_phone(chat_id, u: dict, phone: str, from_user=None) -> None:
         u["step"] = "side"
     # A message carries either inline buttons or the keyboard removal, never
     # both, so the share-my-number keyboard is taken away with its own line.
-    _key_away(chat_id) if SIMPLE else send_message(chat_id, T("Thanks! 🙏"), remove_kb())
+    _key_away(chat_id, "Thanks! 🙏") if SIMPLE else send_message(chat_id, T("Thanks! 🙏"), remove_kb())
     resume_signup(chat_id, u, from_user)
 
 
@@ -2359,9 +2374,9 @@ def show_profile(chat_id, u: dict) -> None:
     )
 
 
-def _key_away(chat_id) -> None:
+def _key_away(chat_id, line="") -> None:
     """v4 simple: the key at the bottom goes. Telegram only does that with a message: one without a sound, taken away at once."""
-    result = _send_retry(p := {"chat_id": chat_id, "text": _tag(T_dyn(_OK_LINE)), "parse_mode": "HTML", "reply_markup": remove_kb(),
+    result = _send_retry(p := {"chat_id": chat_id, "text": _tag(T_dyn(line) if line and KEEP_MESSAGES else T_dyn(_OK_LINE)), "parse_mode": "HTML", "reply_markup": remove_kb(),
                                "disable_notification": True}, call("sendMessage", p))
     _delete_message(chat_id, _sent_id(result))
 
@@ -3835,6 +3850,8 @@ _NEWER_BELOW = "✅ Nothing to do here. Please use the newer post below."
 
 def _group_delete(group, msg_id) -> bool:
     """Take one of the bot's own posts away (Telegram allows it for 48 hours; after that the caller edits it)."""
+    if KEEP_MESSAGES:
+        return False  # (the caller turns it into one line)
     try:
         return bool(_gcall("deleteMessage", {"chat_id": group, "message_id": msg_id}).get("ok"))
     except Exception:  # noqa: BLE001 -- tidying never stops a message
@@ -14711,6 +14728,8 @@ def _wipe_word(chat_id, msg: dict) -> None:
         return
     letters = lambda x: "".join(ch for ch in str(x or "").lower() if ch.isalpha() or unicodedata.category(ch).startswith("M"))  # noqa: E731
     known = {letters(w) for w in _WORDS_MENU | _WORDS_BACK} | {letters(f(w)) for w in (BACK, CANCEL_TEXT, _CMD_MENU) for f in (str, lambda w: i18n.GU.get(w) or w)}
+    if KEEP_MESSAGES and "\u2b05" not in text:
+        return  # (they typed it themselves: it stays. Only the ⬅️ Back key's own bubble goes)
     if letters(text) in known - {""}:
         try:
             call("deleteMessage", {"chat_id": chat_id, "message_id": mid})
