@@ -503,10 +503,6 @@ GU = {
         "આ તમે પહેલાં મોકલી દીધું છે. કશો ફેરફાર થયો નથી.",
     "Show more ›":
         "વધારે બતાવો ›",
-    "⚠️ <b>New dates not reported yet.</b>":
-        "⚠️ <b>નવી તારીખ જણાવવાની હજી બાકી છે.</b>",
-    "❌ No new dates":
-        "❌ નવી તારીખ નથી",
     "<b>Your absences</b>\nTap one to cancel or change it.":
         "<b>તમારી રજાઓ</b>\nરદ કરવા કે બદલવા માટે તેના પર દબાવો.",
     "You have no upcoming absences.":
@@ -517,6 +513,10 @@ GU = {
         "{day} થી",
     "…and {count} more":
         "…અને બીજી {count}",
+    "⚠️ <b>New dates not reported yet.</b>":
+        "⚠️ <b>નવી તારીખ જણાવવાની હજી બાકી છે.</b>",
+    "❌ No new dates":
+        "❌ નવી તારીખ નથી",
     "Nothing else is waiting.":
         "બીજું કશું બાકી નથી.",
     "<i>Cancelled recently: {list}</i>":
@@ -667,8 +667,6 @@ GU = {
         "👉 ફોર્મ ખોલો {when}",
     "❌ Forget it · {when}":
         "❌ નથી મોકલવું {when}",
-    "👉 More is waiting in 🗓 My absences.":
-        "👉 બાકીનું જોવા 🗓 મારી રજાઓ દબાવો.",
     "<i>Test mode: today is treated as {date}.</i>":
         "<i>ટેસ્ટ: આજની તારીખ {date} ગણી છે.</i>",
     "<b>What do you need?</b>":
@@ -677,6 +675,8 @@ GU = {
         "⚠️ આ રજા પણ હજી ચાલુ છે: {when}",
     "🤒 Undo: I can't come · {when}":
         "🤒 નહીં અવાય {when}",
+    "👉 More is waiting in 🗓 My absences.":
+        "👉 બાકીનું જોવા 🗓 મારી રજાઓ દબાવો.",
     "👉 More is waiting: tap 📋 More…":
         "👉 બીજું પણ બાકી છે: ‘📋 બાકીનું જુઓ’ દબાવો.",
     "What do you need to do?":
@@ -717,6 +717,8 @@ GU = {
         "⚠️ <b>તમારી અદલાબદલી હજી મોકલાઈ નથી</b>, પણ હું પ્રયત્ન ચાલુ રાખીશ. શિફ્ટ નજીકમાં હોય તો કો-ઓર્ડિનેટરને ફોન કરો.",
     "🎉 <b>Your swap is approved.</b>":
         "🎉 <b>તમારી અદલાબદલી મંજૂર થઈ.</b>",
+    "You don't need to do anything else.":
+        "તમારે બીજું કંઈ કરવાનું નથી.",
     "I'll message you when it's approved.":
         "મંજૂર થાય એટલે હું તમને મેસેજ કરીશ.",
     "<b>Step 2 of 3.</b> Which day do you want <b>instead</b>? Tap the date:":
@@ -785,14 +787,14 @@ GU = {
         "❌ {name} તરફથી આ અદલાબદલી રદ થઈ. એમણે ફોર્મ મોકલ્યું ન હતું.\nતમારી આ રજા હજી ચાલુ છે: {shift}. આવી શકો તો ‘↩️ હવે હું આવીશ’ દબાવો.",
     "❌ {name} cancelled this swap before sending the form.\nYour shift {shift} is unchanged.":
         "❌ {name} તરફથી આ અદલાબદલી રદ થઈ. એમણે ફોર્મ મોકલ્યું ન હતું.\nતમારી શિફ્ટ એ જ રહેશે: {shift}",
-    "🎉 <b>Your swap is approved.</b> One last step: {shift}":
-        "🎉 <b>તમારી અદલાબદલી મંજૂર થઈ.</b> એક છેલ્લું પગલું: {shift}",
     "🟡 Swap not approved yet: {swap}":
         "🟡 અદલાબદલી હજી મંજૂર થઈ નથી: {swap}",
     "⚠️ Swap <b>NOT sent yet</b>, I'll keep trying: {swap}":
         "⚠️ અદલાબદલી <b>હજી મોકલાઈ નથી</b>, હું પ્રયત્ન ચાલુ રાખીશ: {swap}",
     "{give} → {take}":
         "{give} → {take}",
+    "🎉 <b>Your swap is approved.</b> One last step: {shift}":
+        "🎉 <b>તમારી અદલાબદલી મંજૂર થઈ.</b> એક છેલ્લું પગલું: {shift}",
     "🟡 Swap approved, NOT done yet. <b>Waiting for the form:</b> {swap}":
         "🟡 અદલાબદલી મંજૂર, પણ હજી પૂરી નથી. <b>ફોર્મની રાહ જોવાય છે:</b> {swap}",
     "🟡 Swap NOT done yet. <b>Waiting for the form:</b> {swap}":
