@@ -1130,7 +1130,9 @@ def call(method: str, payload: dict, timeout: int = 15) -> dict:
         status, body = _tg_post(method, json.dumps(payload).encode(), timeout)
         if 200 <= status < 300:
             return json.loads(body.decode())
-        logger.error("%s failed: HTTP %s %s", method, status, body[:400])
+        # (a quick double tap, or a message that has nothing to take away: nothing went wrong, nobody is told)
+        quiet = status == 400 and any(w in body for w in (b"not modified", b"can't be edited", b"to edit not found", b"to delete not found"))
+        logger.log(logging.INFO if quiet else logging.ERROR, "%s failed: HTTP %s %s", method, status, body[:400])
         try:
             parsed = json.loads(body.decode())
             if isinstance(parsed, dict) and parsed.get("ok") is False:
