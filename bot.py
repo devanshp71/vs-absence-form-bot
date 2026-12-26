@@ -4526,7 +4526,93 @@ def _record_result(reqs: list, rec: dict, status: str, payload: dict, picked=Non
     if kind == "back_in" and status != "Pending":  # (nothing changed: the row may still carry the note of the other absence as "Still out")
         _mark_again(users.get(_ref_index.get(rec.get("ref"))), _halves(rec))
     _queue_group_note(reqs, rec, kind, status)
+    _tell_not_written(reqs, rec, kind, payload)
+    if SIMPLE:
+        _by_hand_review()  # (a trip that was made shorter: the post names the days that are left)
     return _result_words(rec, kind, status, picked)
+
+
+def _why_not(payload: dict, kind: str) -> str:
+    """Why the flow did not write (all of) this on the schedule, in words for the coordinators; "" = nothing for them to do
+    (written, or this person is simply not on the schedule on those days). note: from flow v14 on."""
+    note = str(payload.get("note") or "").upper()
+    if note.startswith("NOT WRITTEN"):
+        return "The bot could not open the schedule."
+    if "AMBIGUOUS" in note or "SIMILAR ROW NOT WRITTEN" in note:
+        return "The name and phone number don't match the schedule."
+    if payload.get("rows"):
+        return ""
+    if kind == "back_in" and ("NO BOT ABSENCE ON ROW" in note or "ROW CHANGED SINCE ABSENCE" in note):
+        return "They were marked off by hand."
+    if any(w in note for w in ("FORMULA CELL", "SHEET SKIPPED", "NO SHEETS")):
+        return "The bot could not change the schedule."
+    return ""
+
+
+def _still_away(u: dict, rec: dict) -> dict:
+    """The absence without the days at its beginning or end that they said since they can come (that cancel is on its way)."""
+    first, last = _rec_dates(rec)
+    one = datetime.timedelta(days=1)
+    for b in u.get("requests") or []:
+        if b.get("kind") == "back_in" and b.get("trims") == rec.get("ref") and _nf_on(b) and b.get("status") in ("opened", "sent", "review") and first and first != last:
+            f, l = _rec_dates(b)
+            if f and f <= first <= l < last:
+                first = l + one
+            elif f and first < f <= last <= l:
+                last = f - one
+    return dict(rec, first=first.isoformat(), last=last.isoformat()) if first else rec
+
+
+@english
+def _by_hand_item(u: dict, rec: dict, check: bool, why: str) -> dict:
+    back = rec.get("kind") == "back_in"
+    asked = _not_off(u, rec) if back else _still_away(u, rec)
+    say = _g_item(u, asked, "check" if check else "mark")
+    say["lines"] = [why] + say["lines"]
+    if back:  # (a day that is also in another absence)
+        say["lines"] += [f"Leave them off {_g_words(_rec_when(r))}." for r in _live_off(u) if r.get("ref") != rec.get("trims") and _halves(r) & _halves(asked)]
+    return say
+
+
+def _tell_not_written(reqs: list, rec: dict, kind: str, payload: dict) -> None:
+    """Owner, Dec 26: an absence (or its cancel) that the flow could not write goes to the coordinators' group, not only into
+    the flow's email. Swaps have their own post. Caller holds _req_lock."""
+    target = next((r for r in reqs if kind == "back_in" and r.get("ref") in (rec.get("cancels"), rec.get("trims"))), None) or {}
+    if not SIMPLE or rec.get("swap_aid") or rec.get("swap_group") or target.get("swap_aid") or target.get("swap_group"):
+        return
+    key, why, u = f"by-hand:{rec.get('ref')}", _why_not(payload, kind), users.get(_ref_index.get(rec.get("ref")))
+    if not why:
+        _group_todo_close(key, "It is on the schedule now.")
+    elif u is not None and (_rec_dates(rec)[1] or _today()) >= _today():
+        check = bool(payload.get("rows"))
+        say = _by_hand_item(u, rec, check, why)
+        if _group_todo(u.get("side"), say["title"], say["lines"], key, say):
+            rec["by_hand"] = {"check": check, "why": why}
+
+
+def _by_hand_review() -> None:
+    """The volunteer said something new since: those posts say what is still to do, or go. Caller holds _req_lock."""
+    for it in list(_cs("items").values()):
+        ref = str(it.get("key")).partition(":")[2] if isinstance(it, dict) and it.get("state") == "open" and str(it.get("key")).startswith("by-hand:") else None
+        u = users.get(_ref_index.get(ref)) if ref else None
+        rec = next((r for r in (u or {}).get("requests") or [] if r.get("ref") == ref), None)
+        if rec is None:
+            continue
+        live, back = _live_off(u), rec.get("kind") == "back_in"
+        if back and _halves(rec) <= set().union(*(_halves(r) for r in live if r.get("ref") != rec.get("trims"))):
+            _nf_by_hand(ref, True)
+            _group_todo_close(it["key"], "They can't come after all.")
+        elif not back and not any(r is rec for r in live):
+            _group_todo_close(it["key"], "They can come after all.")
+        elif not back and _halves(rec) <= set().union(*(_halves(r) for r in live if r is not rec and r.get("status") == "applied" and r.get("created", "") > rec.get("created", ""))):
+            _group_todo_close(it["key"], "It is on the schedule now.")
+        else:
+            was = rec.get("by_hand") or {}
+            say = _by_hand_item(u, rec, bool(was.get("check")), str(was.get("why") or ""))
+            if (say["title"], say["lines"]) != (it.get("title"), it.get("lines")):
+                it.update({k: say[k] for k in ("title", "lines", "who", "short")})
+                for g, m in [p for p in it.get("posts") or [] if p and len(p) == 2 and p[1] and p[1] is not True]:
+                    _group_outbox.append((g, "", None, {"gitem": it["id"], "edit": m}))
 
 
 
@@ -12777,6 +12863,7 @@ def _back_item(u: dict, rec: dict) -> dict:
 def _asked_for_nothing() -> None:
     """CHECK: is X back on Monday? -> they said since that they can't come on Monday: nobody has to look (or: leave them off that half)."""
     with _req_lock:
+        _by_hand_review()
         for it in list(_cs("items").values()):
             ref = str(it.get("key") or "").partition(":")[2] if isinstance(it, dict) and it.get("state") == "open" and str(it.get("key")).startswith("form-missing:") else None
             u = users.get(_ref_index.get(ref)) if ref else None
@@ -12871,11 +12958,13 @@ def _again_result(is_owner, payload: dict, rid: str, status: str, first, last, p
                 continue  # (that one went out first)
             if x.get("key"):
                 _group_todo_close(x.pop("key"), "It is on the schedule now." if status == "Applied" else "The answer has arrived.")
-            if status != "Applied" and not payload.get("rows") and _rows_changed(r) and not any(b.get("trims") == r.get("ref") and b.get("status") != "opened" for b in u["requests"]):
+            if (_why_not(payload, "absence") or status != "Applied" and not payload.get("rows") and _rows_changed(r)) and not any(b.get("trims") == r.get("ref") and b.get("status") != "opened" for b in u["requests"]):
                 _again_ask(u, r, "mark")
                 x["s"] = "asked"
             else:
                 x["s"] = "ok"
+                if status == "Applied" and payload.get("rows"):
+                    _group_todo_close(f"by-hand:{r.get('ref')}", "It is on the schedule now.")
                 if status == "Applied" and r.get("status") == "review":  # (that shift was put on the schedule only after the first try)
                     r.update(status="applied", rows=payload.get("rows"))
                     hit = _swap_appr(r)
@@ -14422,7 +14511,7 @@ def _gitems_prune(now) -> None:
     by the rule for swaps (prune_state): a month old AND its day a week over."""
     over = (_today() - datetime.timedelta(days=PRUNE_BUTTON_DAYS)).isoformat()
     old = [str(it.get("key")) for it in _gitems_open() if (_when(it.get("at")) or now) < now - datetime.timedelta(days=PRUNE_SETTLED_DAYS)]
-    old = [k for k in old if k.partition(":")[0] in ("form-missing", "pending")]
+    old = [k for k in old if k.partition(":")[0] in ("form-missing", "pending", "by-hand")]
     if old:
         with _req_lock:
             ahead = {r.get("ref") for u in list(users.values()) for r in u.get("requests") or [] if (r.get("last") or "9") >= over}
@@ -14575,7 +14664,7 @@ def _gitem_redo(group, ident, from_user: dict) -> str:
         for key in ("by_id",) if late else ("by", "by_id", "done_at", "closed_at", "rem_at"):
             it.pop(key, None)
         posts = [tuple(x) for x in it.get("posts") or [] if x and len(x) == 2 and x[1] and x[1] is not True]
-    if not late and str(it.get("key") or "").startswith("form-missing:"):
+    if not late and str(it.get("key") or "").startswith(("form-missing:", "by-hand:")):
         _nf_by_hand(it["key"].partition(":")[2], False)
     for g, m in posts:
         _queue_message(g, "", None, gitem=ident, edit=m)
@@ -16198,7 +16287,7 @@ def _unhand(*recs, note: str = "") -> None:
         keys = {(r.get("auto") or {}).pop("key", None)}
         with _req_lock:  # (also one whose Done was taken back, and one of an older build)
             keys |= {it.get("key") for it in _cs("items").values() if isinstance(it, dict) and it.get("state") == "open"
-                     and (str(it.get("key") or "").startswith(f"form-send:{r['ref']}:") or it.get("key") in (f"form-missing:{r['ref']}", f"pending:{r['ref']}"))}
+                     and (str(it.get("key") or "").startswith(f"form-send:{r['ref']}:") or it.get("key") in (f"form-missing:{r['ref']}", f"pending:{r['ref']}", f"by-hand:{r['ref']}"))}
         for key in keys - {None}:
             _group_todo_close(key, note or "The swap was cancelled. Please don't send the form." if str(key).startswith("form-send:") else "It was cancelled.")
 
@@ -16208,7 +16297,7 @@ def on_group_todo_done(key: str, _by) -> None:
     waited for like any other form the bot sends."""
     kind, _, rest = str(key).partition(":")
     ref = rest.partition(":")[0]
-    if kind == "form-missing":
+    if kind in ("form-missing", "by-hand"):
         _nf_by_hand(ref, True)
     if kind != "form-send":
         return
