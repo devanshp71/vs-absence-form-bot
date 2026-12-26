@@ -211,6 +211,12 @@ GU = {
         "English અક્ષરોમાં લખો.",
     "Please type it in English letters, as on the schedule.":
         "શેડ્યૂલમાં છે તેમ, English અક્ષરોમાં લખો.",
+    "🔴 You give up: {shift}":
+        "🔴 તમે છોડો છો: {shift}",
+    "🟢 You take: {shift}":
+        "🟢 તમે લો છો: {shift}",
+    "👉 Tap <b>✅ Finish</b>.":
+        "👉 <b>✅ પૂરું કરો</b> દબાવો.",
     "OK.":
         "ભલે.",
     "📱 Share my phone number":
@@ -487,10 +493,6 @@ GU = {
         "⚠️ <b>પણ આ અદલાબદલી હવે મંજૂર નથી.</b> જો તમે આવી શકો, તો ↩️ દબાવો.",
     "✅ <b>Got it. Your swap is done.</b>":
         "✅ <b>નોંધ લીધી. તમારી અદલાબદલી થઈ ગઈ.</b>",
-    "🔴 You give up: {shift}":
-        "🔴 તમે છોડો છો: {shift}",
-    "🟢 You take: {shift}":
-        "🟢 તમે લો છો: {shift}",
     "(You first picked {when}.)":
         "(પહેલાં તમારી પસંદગી હતી: {when}.)",
     "<i>(You changed it on the form. You first picked {when}.)</i>":
@@ -673,6 +675,8 @@ GU = {
         "👉 ફોર્મ ખોલો {when}",
     "❌ Forget it · {when}":
         "❌ નથી મોકલવું {when}",
+    "🔁 New swap":
+        "🔁 નવી અદલાબદલી",
     "<i>Test mode: today is treated as {date}.</i>":
         "<i>ટેસ્ટ: આજની તારીખ {date} ગણી છે.</i>",
     "<b>What do you need?</b>":
@@ -815,12 +819,10 @@ GU = {
         "🟡 અદલાબદલી · કો-ઓર્ડિનેટરનો જવાબ બાકી: {swap}",
     "{mine} ↔ {theirs}":
         "{mine} ↔ {theirs}",
-    "🟡 <b>Your swap question was not opened yet:</b> {shift}":
-        "🟡 <b>તમારો અદલાબદલીનો સવાલ હજી ખૂલ્યો નથી:</b> {shift}",
-    "🟡 Swap waiting for {name}: {swap}":
-        "🟡 અદલાબદલી · {name} નો જવાબ બાકી: {swap}",
     "🟡 Swap waiting for the other volunteer: {swap}":
         "🟡 અદલાબદલી · બીજા સ્વયંસેવકનો જવાબ બાકી: {swap}",
+    "🟡 Swap waiting for {name}: {swap}":
+        "🟡 અદલાબદલી · {name} નો જવાબ બાકી: {swap}",
     "🟡 Swap with {name} waiting for a coordinator: {swap}":
         "🟡 {name} સાથે અદલાબદલી · કો-ઓર્ડિનેટરનો જવાબ બાકી: {swap}",
     "❌ Cancel this swap · {shift}":
