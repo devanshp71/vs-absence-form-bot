@@ -1046,7 +1046,7 @@ def _tg_take():
     return found
 
 
-def _tg_post(method: str, body: bytes, timeout) -> tuple:
+def _tg_post(method: str, body: bytes, timeout, again: bool = False) -> tuple:
     """(HTTP status, answer). A kept connection that turns out to be closed is replaced by a new one, once."""
     path = urllib.parse.urlsplit(API).path + "/" + method
     conn = _tg_take()
@@ -1063,6 +1063,8 @@ def _tg_post(method: str, body: bytes, timeout) -> tuple:
             conn.close()
             if kept:
                 continue  # closed while it was idle: the request was not taken
+            if method != "sendMessage" and not again:
+                return _tg_post(method, body, timeout, again=True)  # a blip (Dec 26, 8:05: "Connection reset by peer"); doing these twice does no harm
             raise
         except Exception:
             conn.close()
@@ -8895,6 +8897,8 @@ def handle_approval_tap(group_chat, message_id, data, from_user) -> str:
         _flush_group_outbox()
         return f"Declined. {names} was told." if len(people) == 1 else f"Declined. {names} were told."
     _swap_deliver(v_chat, u, aid, rec, (LEAD_APPROVED, {"name": safe_who}))
+    if rec.get("auto"):
+        return f"Approved. {names} was told. The schedule updates by itself." if " and " not in names else f"Approved. {names} were told. The schedule updates by itself."
     return f"Approved. {names} got the form to send."
 
 
