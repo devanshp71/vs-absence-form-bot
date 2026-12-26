@@ -1039,6 +1039,8 @@ GU = {
         "હમણાં ફોર્મ મોકલશો નહીં.",
     "↩️ Sorry, that was tapped by mistake. Your swap is waiting for a coordinator again.":
         "↩️ માફ કરજો, કો-ઓર્ડિનેટરથી ભૂલથી બટન દબાઈ ગયું હતું. તમારી અદલાબદલી માટે ફરી એમનો જવાબ બાકી છે.",
+    "⚠️ <b>This may not be saved.</b> Please call a coordinator.":
+        "⚠️ <b>આ કદાચ નોંધાયું નથી.</b> કો-ઓર્ડિનેટરને ફોન કરો.",
     "<b>Cancel this swap?</b>":
         "<b>આ અદલાબદલી રદ કરવી છે?</b>",
     "❌ Yes, cancel it":
