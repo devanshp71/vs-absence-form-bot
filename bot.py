@@ -1141,7 +1141,8 @@ def call(method: str, payload: dict, timeout: int = 15) -> dict:
         except Exception:  # noqa: BLE001
             pass
     except Exception as exc:  # noqa: BLE001
-        logger.error("%s failed: %s", method, exc)
+        # (getMe is only the look every few minutes whether Telegram answers: away for longer than 5 minutes has an alert of its own)
+        logger.log(logging.WARNING if method == "getMe" else logging.ERROR, "%s failed: %s", method, exc)
     return {}
 
 
@@ -2678,6 +2679,93 @@ def latest_absence(u: dict) -> "dict | None":
     return max(recs, key=lambda r: next((i for i, x in enumerate(reqs) if x is r), -1))
 
 
+# ---- the bot may be down (Dec 27) ---------------------------------------------------------------------------
+# The Microsoft form, the flow and the schedule do not need this bot. So the form's button is pinned at the top of every
+# volunteer's chat, with their details filled in, and in the coordinators' group: a button with a link works without the bot.
+# What is sent that way comes back like every other result (_from_the_form): it is in My absences too.
+PIN_FORM = os.environ.get("PIN_FORM", "1").strip() != "0"
+
+
+def _pin_post(chat_id, old: dict, text: str, button: str, url: str) -> "dict | None":
+    """Post it silently and pin it, or put the new words / link on the one that is there. None: not now, again next time."""
+    markup = {"inline_keyboard": [[{"text": button, "url": url}]]}
+    body = {"chat_id": chat_id, "text": _tag(text), "parse_mode": "HTML", "reply_markup": markup, "disable_web_page_preview": True}
+    if old.get("mid"):
+        got = call("editMessageText", dict(body, message_id=old["mid"])) or {}
+        if got.get("ok") or "not modified" in str(got.get("description")):
+            return dict(old)
+        if "not found" not in str(got.get("description")) and "can't be edited" not in str(got.get("description")):
+            return None  # (Telegram did not answer)
+    got = call("sendMessage", dict(body, disable_notification=True)) or {}
+    mid = (got.get("result") or {}).get("message_id")
+    if not mid:
+        return None
+    call("pinChatMessage", {"chat_id": chat_id, "message_id": mid, "disable_notification": True})
+    return {"mid": mid}
+
+
+def _pin_form(chat_id, u: dict) -> None:
+    if not (PIN_FORM and SIMPLE and has_profile(u)):
+        return
+    try:
+        url = _form_link({FIELD_IDS["side"]: _choice(SIDE_LABELS[u["side"]]), FIELD_IDS["first_name"]: u["first_name"],
+                          FIELD_IDS["last_name"]: u["last_name"], FIELD_IDS["phone"]: u["phone"]})
+        text = T("📌 <b>Is the bot not answering?</b>\nUse this form instead. To swap a shift, call a coordinator.")
+        now = hashlib.sha1((url + text).encode()).hexdigest()[:12]
+        if (u.get("_pin") or {}).get("v") == now:
+            return
+        got = _pin_post(chat_id, u.get("_pin") or {}, text, T("📝 Open the form"), url)
+        if got is not None:
+            u["_pin"] = dict(got, v=now)
+    except Exception:  # noqa: BLE001 -- never in the way of the menu
+        logger.warning("The form could not be pinned", exc_info=True)
+
+
+@english
+def _pin_form_groups() -> None:
+    if not (PIN_FORM and SIMPLE):
+        return
+    pins, url = _cs("pins"), _form_link({})
+    text = ("📌 <b>Is the bot not answering?</b>\nVolunteers use the button at the top of their chat, or this form. It still goes on the schedule.\n"
+            "Swaps: change the schedule by hand.")
+    now = hashlib.sha1((url + text).encode()).hexdigest()[:12]
+    for g in _coord_groups():
+        if (pins.get(str(g)) or {}).get("v") != now:
+            got = _pin_post(g, pins.get(str(g)) or {}, text, "📝 Open the form", url)
+            if got is not None:
+                pins[str(g)] = dict(got, v=now)
+
+
+def _from_the_form(chat_id, u: dict, payload: dict, kind: str, first, last, part: str, time_text: str) -> "dict | None":
+    """A form this volunteer filled in without the bot (it was down, or they used the link): a request like any other, so that it is
+    in My absences and can be cancelled there. None when it may be the late answer to something the bot sent. Caller holds _req_lock."""
+    given = str(payload.get("fn") or "").strip()
+    if not (SIMPLE and PIN_FORM and has_profile(u) and given):
+        return None
+    if not _one_person(u, dict(u, first_name=given, last_name=str(payload.get("ln") or "").strip() or u.get("last_name"))):
+        return None
+    rec = {"ref": _new_ref(), "kind": kind, "one_or_multiple": "Just one day" if first == last else "Multiple days",
+           "single_day": _fmt_date(first) if first == last else "", "first_day": "" if first == last else _fmt_date(first),
+           "last_day": "" if first == last else _fmt_date(last), "part_of_day": part or (PART_LABELS["full"] if first == last else ""),
+           "time_text": time_text or "", "first": first.isoformat(), "last": last.isoformat(), "created": _utcnow().isoformat(timespec="seconds"),
+           "status": "sent", "seen": [], "web": True, "who": _who(u)}
+    mine = _halves(rec)
+    for r in u.get("requests") or []:
+        if r.get("kind") == kind and not r.get("web") and _halves(r) & mine and _utcnow() - (_created(r) or _utcnow()) < datetime.timedelta(days=2):
+            return None
+    if last < _today() or kind == "back_in" and not any(_halves(r) & mine for r in _live_off(u, rec)):
+        return None
+    rec["summary"] = _form_summary(kind, first, last, rec["part_of_day"], rec["time_text"])
+    rec["sum"] = _sum_data(first, last, rec["part_of_day"], rec["time_text"], multi=first != last)
+    if kind == "back_in":
+        rec["edited"] = True  # it takes back exactly the days on the form
+    reqs = u.setdefault("requests", [])
+    reqs.append(rec)
+    _ref_index[rec["ref"]] = chat_id
+    _trim_requests(reqs, rec)
+    return rec
+
+
 def ask_entry_choice(chat_id):
     u = get_user(chat_id)
     hello = u.pop("_hello", "")
@@ -2694,6 +2782,7 @@ def ask_entry_choice(chat_id):
         else:
             waiting_line, rows = _swap_menu(chat_id, u)
     text, rows = _menu_parts(u, hello, waiting_line, rows, top=_question_menu(chat_id, u))
+    _pin_form(chat_id, u)
     if GUJARATI_ENABLED:
         rows = rows + [[_lang_btn()]]  # always the last row; not one of the menu's seven
     _out.lead = chat_id if hello or u.get("_menu_note") or chat_id in _next_lead else None
@@ -5091,6 +5180,9 @@ def apply_phone_result(payload: dict) -> bool:
             if twins and len({tuple(_who(_then(users[c], r))) for c, r in twins}) == 1:  # one person on two phones, the same day twice: the first one first
                 pool = dict([min(((c, [r]) for c, r in twins), key=lambda x: str(x[1][0].get("created")))])
             pool = _swap_narrow(pool, rid, first, last, part)  # same last 4 digits on both sides of a swap
+            if not pool and full_phone and len(owners) == 1 and not _already_answered(users[owners[0]], kind, first, last, part):
+                web = _from_the_form(owners[0], users[owners[0]], payload, kind, first, last, part, time_text)
+                pool = {owners[0]: [web]} if web is not None else pool
             if len(pool) != 1:
                 if not pool and len(owners) == 1:
                     # An old form submitted once more for something already answered (or
@@ -8238,9 +8330,12 @@ def bot_username() -> str:
         return BOT_USERNAME
     if "name" not in _bot_username_cache:
         try:
-            _bot_username_cache["name"] = ((call("getMe", {}) or {}).get("result") or {}).get("username", "") or ""
+            name = ((call("getMe", {}) or {}).get("result") or {}).get("username", "") or ""
         except Exception:  # noqa: BLE001
-            _bot_username_cache["name"] = ""
+            name = ""
+        if not name:
+            return ""  # (Telegram did not answer: asked again next time)
+        _bot_username_cache["name"] = name
     return _bot_username_cache["name"]
 
 
@@ -13964,6 +14059,7 @@ def coord_tick() -> bool:
             last_rem[group] = mark
 
     if SIMPLE:
+        _on_its_own(_pin_form_groups)
         _on_its_own(_days_over)
     with _req_lock:
         for a_chat, a in list(users.items()):

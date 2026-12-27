@@ -305,6 +305,10 @@ GU = {
         "🤒 ના, નહીં અવાય",
     "That absence is not cancelled.":
         "એ રજા રદ થઈ નથી.",
+    "📌 <b>Is the bot not answering?</b>\nUse this form instead. To swap a shift, call a coordinator.":
+        "📌 <b>બોટ જવાબ નથી આપતું?</b>\nતો આ ફોર્મ ભરો. શિફ્ટની અદલાબદલી માટે કો-ઓર્ડિનેટરને ફોન કરો.",
+    "📝 Open the form":
+        "📝 ફોર્મ ખોલો",
     "Glad you can make it! Is it one day, or multiple days?":
         "તમે આવી શકશો એ જાણીને આનંદ થયો! એક દિવસ, કે વધારે દિવસ?",
     "Just one day":
