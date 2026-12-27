@@ -5306,8 +5306,11 @@ def _short_label(rec) -> str:
 
 def _in_backend(u: dict, r: dict) -> bool:
     """The rule of the list (owner, Dec 26): only what was submitted AND whose result came back from the schedule's flow.
-    Approved by a coordinator but not sent, or sent with no result: not in the list. An absence they cancelled stays in it
-    until the cancel itself has come back."""
+    Approved by a coordinator but not sent, or sent with no result: not in the list. An absence they cancelled is gone at
+    once (owner, Dec 26 evening: "I said I can come, but it still shows"); it is back only if the form was refused."""
+    if any(b.get("kind") == "back_in" and b.get("cancels") == r.get("ref") and not b.get("trims") and b.get("status") != "cancelled" and _nf_on(b)
+           for b in u.get("requests") or []):
+        return False
     if not r.get("hand") and (not r.get("rid") or r.get("status") not in ("applied", "pending", "review")):
         return False  # (hand: the flow never answered; a coordinator put it on the schedule and tapped Done: see _by_hand)
     if r.get("hand") and not r.get("rid") and _swap_is_off(r) and _on_schedule(r) != "yes":
@@ -5322,7 +5325,7 @@ def _simple_mine(chat_id, u: dict, start: int = 0) -> None:
     recs = active_shifts(u, lambda r: _in_backend(u, r))
     start = start if 0 <= start < len(recs) else 0
     page = recs[start:start + MY_ABSENCES_MAX]
-    rows = [[(_mine_label(r), f"mine:one:{r['ref']}")] for r in page]
+    rows = [[(_mine_label(_still_away(u, r)), f"mine:one:{r['ref']}")] for r in page]
     head = T("<b>Tap one to cancel or change it.</b>") if page else T("You have no upcoming absences.")
     if len(recs) > start + len(page):
         rows.append([(T_dyn(SHOW_MORE), f"mine:more:{start + MY_ABSENCES_MAX}")])
@@ -5364,7 +5367,7 @@ def _simple_one(chat_id, u: dict, ref: str) -> None:
         text = (T("🔴 You give up: {shift}", shift=_esc(_rec_when(rec))) + "\n"
                 + T("🟢 You take: {shift}", shift=_esc(_take_words(rec.get("swap_take"), rec["swap"], rec))))
     else:
-        text = (T("🕕 I'll come later that day") if _comes_later(rec) else T("🤒 Can't come")) + "\n📅 " + _esc(_rec_when(rec))
+        text = (T("🕕 I'll come later that day") if _comes_later(rec) else T("🤒 Can't come")) + "\n📅 " + _esc(_rec_when(_still_away(u, rec)))
     rows = [[(T_dyn(SWAP_CANCEL) if swap else T("↩️ I can come after all"), f"mine:in:{ref}")]]
     if not rec.get("swap"):  # (a swap's dates were agreed: it is cancelled, not changed)
         rows.append([(T_dyn(LATEST_CHANGE), f"latest:change:{ref}")])
