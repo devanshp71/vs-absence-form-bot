@@ -3098,7 +3098,7 @@ def ask_part_of_day(chat_id):
     )
 
 
-SIMPLE_TIMES = {"10am": 10, "2pm": 14, "5pm": 17}
+SIMPLE_TIMES = {f"{(h - 1) % 12 + 1}{'am' if h < 12 else 'pm'}": h for h in range(9, 21)}  # 9am to 8pm, a button each: nobody has to type
 
 
 def _times_left(u: dict) -> list:
@@ -3115,9 +3115,9 @@ def ask_time_text(chat_id):
     rows = [[_same_btn(kept, "time:same")]] if kept else []  # typed before they went back
     if SIMPLE:
         times = _times_left(u)
-        send_message(chat_id, T("<b>What time will you come?</b>\nTap one, or type it, like 6pm.") if times
+        send_message(chat_id, T("<b>What time will you come?</b>\nTap the closest time.") if times
                      else T("<b>What time will you come?</b>\nType it, like 6pm."),
-                     kb([[(t, f"time:{t}")] for t in times] + rows + [_nav_row(u)]))
+                     kb([[(t, f"time:{t}") for t in times[i:i + 3]] for i in range(0, len(times), 3)] + ([] if kept in times else rows) + [_nav_row(u)]))
         return
     send_message(chat_id, T("From what time can you come? (e.g. 6pm)"), kb(rows + [_nav_row(u)]))
 
