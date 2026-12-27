@@ -167,7 +167,7 @@ OUT_OF_TOWN_WORDS = ["બહારગામ", "bahargam"]
 INDIA_WORDS = ["ઇન્ડિયા", "ઈન્ડિયા", "દેશ જાઉં છું"]
 TRIP_WORDS = ["ટ્રિપ", "વેકેશન"]
 # "I can come after all" (opens the list of their absences).
-CAN_COME_WORDS = ["હવે આવીશ", "હવે આવી શકીશ", "આવી શકીશ", "હવે અવાશે", "હવે ફાવશે", "આવી જઈશ",
+CAN_COME_WORDS = ["હવે આવીશ", "હું આવીશ", "આવીશ", "હવે આવી શકીશ", "આવી શકીશ", "હવે અવાશે", "હવે ફાવશે", "આવી જઈશ",
                   "have avis", "have avi sakis", "avi sakish", "have avashe", "have favshe", "avi jais"]
 CANCEL_LEAVE_WORDS = ["રજા રદ કરો", "રજા રદ", "રજા કેન્સલ", "રજા નથી જોઈતી", "raja rad karo", "raja cancel", "raja nathi joiti"]
 
@@ -657,6 +657,10 @@ GU = {
         "આ રજા પહેલેથી નોંધાયેલી છે: {when}.",
     "You already reported {when}. Nothing more to do.":
         "આની જાણ તમે પહેલેથી કરી દીધી છે: {when}. તમારે હવે કશું કરવાનું નથી.",
+    "⚠️ But you will still come later: {when}.":
+        "⚠️ પણ આ દિવસે તમે મોડેથી આવશો: {when}.",
+    "⚠️ But you still can't come: {when}.":
+        "⚠️ પણ આ દિવસે તમારાથી નહીં અવાય: {when}.",
     "🟡 <b>Swap not cancelled yet:</b> {when}":
         "🟡 <b>અદલાબદલી હજી રદ થઈ નથી:</b> {when}",
     "🟡 <b>Not finished:</b> you can come {when}":
@@ -723,6 +727,8 @@ GU = {
         "👉 <b>✅ પૂરું કરો</b> દબાવો, પછી ફોર્મમાં <b>Submit</b> દબાવો.",
     "❌ {name} cancelled the swap.\n🔴 Don't come: {given}\nCan you come {shift}?":
         "❌ {name} તરફથી અદલાબદલી રદ થઈ.\n🔴 આ શિફ્ટમાં ન આવશો: {given}\nઆ શિફ્ટમાં આવી શકશો? {shift}",
+    "Can you come {shift}?":
+        "આ શિફ્ટમાં આવી શકશો? {shift}",
     "🟡 <b>Your swap is not approved yet.</b>":
         "🟡 <b>તમારી અદલાબદલી હજી મંજૂર થઈ નથી.</b>",
     "Please come: {shift}":
@@ -1041,6 +1047,12 @@ GU = {
         "↩️ માફ કરજો, કો-ઓર્ડિનેટરથી ભૂલથી બટન દબાઈ ગયું હતું. તમારી અદલાબદલી માટે ફરી એમનો જવાબ બાકી છે.",
     "⚠️ <b>This may not be saved.</b> Please call a coordinator.":
         "⚠️ <b>આ કદાચ નોંધાયું નથી.</b> કો-ઓર્ડિનેટરને ફોન કરો.",
+    "👉 Tap <b>✅ Confirm</b>. On the page that opens, press <b>Submit</b> at the bottom.":
+        "👉 <b>✅ હા, બરાબર છે</b> દબાવો. જે પેજ ખૂલે તેમાં નીચે <b>Submit</b> દબાવો.",
+    "⚠️ <b>Not sent.</b> Nobody has been told yet.":
+        "⚠️ <b>મોકલાયું નથી.</b> હજી કોઈને જાણ થઈ નથી.",
+    "⚠️ <b>Not sent.</b>":
+        "⚠️ <b>મોકલાયું નથી.</b>",
     "<b>Cancel this swap?</b>":
         "<b>આ અદલાબદલી રદ કરવી છે?</b>",
     "❌ Yes, cancel it":
