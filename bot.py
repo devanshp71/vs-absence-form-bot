@@ -11452,6 +11452,7 @@ def _slot_label(a_chat, rec: dict, part: str) -> str:
     if part == "post":
         return f"🟡 Approve? {names(list(people))} · {_g_day(people['a']['day'])}"
     tasks = [t for t in _slot_tasks(a_chat, rec, part) if t[1] in people]
+    tasks = [t for t in tasks if any(x >= _today() for x in _task_days(a_chat, rec, [t]))] or tasks  # (one of the two days is over)
     if not tasks:
         return f"⚠️ Undo {names(list(people))} · {_g_day(people['a']['day'])}"
     kind = next(k for k in _G_TASKS if any(t[0] == k for t in tasks))
@@ -12998,6 +12999,7 @@ def _again_one() -> bool:
             tmp["answers"] = {"one_or_multiple": "Multiple days", "first_day": _fmt_date(first), "last_day": _fmt_date(last), "reason": tmp["answers"]["reason"]}
         x.update(s="sent", at=now.isoformat(timespec="seconds"), n=x["n"] + 1, q=[first.isoformat(), last.isoformat(), tmp["answers"].get("part_of_day") or ""])
         url = build_prefill_url(tmp, None)
+        x["as"] = _sent_as(url)
     save_users()  # first on disk, then sent
     with _busy():
         got = _form_submit(url)
@@ -13017,10 +13019,11 @@ def _again_result(is_owner, payload: dict, rid: str, status: str, first, last, p
     """Is this the flow's answer to an absence that was sent once more? Caller holds _req_lock."""
     word = lambda *w: " ".join(" ".join(str(x or "") for x in w).lower().split())  # noqa: E731
     for u in users.values():
-        if not is_owner(u) or payload.get("fn") and word(u.get("first_name"), u.get("last_name")) != word(payload["fn"], payload.get("ln")):
-            continue
+        same = is_owner(u) and not (payload.get("fn") and word(u.get("first_name"), u.get("last_name")) != word(payload["fn"], payload.get("ln")))
         for r in u.get("requests") or []:
             x = r.get("re") or {}
+            if not (_is_from(payload, is_owner, u, x) if x.get("as") else same):  # (their name may have changed since it was sent)
+                continue
             if x.get("rid") == rid:
                 return True
             if x.get("s") not in ("sent", "asked") or x.get("q", [])[:2] != [first.isoformat(), last.isoformat()] or part and x["q"][2] and part != x["q"][2]:
