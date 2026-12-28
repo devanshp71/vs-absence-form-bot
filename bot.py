@@ -2787,7 +2787,8 @@ def _from_the_form(chat_id, u: dict, payload: dict, kind: str, first, last, part
     for r in u.get("requests") or []:
         if r.get("kind") == kind and not r.get("web") and _halves(r) & mine and _utcnow() - (_created(r) or _utcnow()) < datetime.timedelta(days=2):
             return None
-    if _rec_over(rec) or kind == "back_in" and not any(_halves(r) & mine for r in _live_off(u, rec)):
+    # (a shift of today that is over by now: it is on the schedule, so they hear "Got it" all the same; My absences leaves it out by itself)
+    if last < _today() or kind == "back_in" and not any(_halves(r) & mine for r in _live_off(u, rec)):
         return None
     rec["summary"] = _form_summary(kind, first, last, rec["part_of_day"], rec["time_text"])
     rec["sum"] = _sum_data(first, last, rec["part_of_day"], rec["time_text"], multi=first != last)
@@ -5107,6 +5108,12 @@ def _by_bot(r: dict) -> bool:
     return _nf_said(r) or _nf_ask(r) or (r.get("auto") or {}).get("s") in ("wait", "sent")
 
 
+def _other_part(r: dict, part: str) -> bool:
+    """The bot sent this form itself, for another part of the day: this answer is another form's (the pinned one)."""
+    sent = "sent" in ((r.get("nf") or {}).get("s"), (r.get("auto") or {}).get("s"))
+    return sent and part in _PART_KEY and r.get("part_of_day") in _PART_KEY and part != r["part_of_day"]
+
+
 def _in_order(req: dict, back: dict) -> bool:
     """The bot sent the cancel after the entry it cancels, and the flow has written the cancel: it takes them in that order,
     only the answers changed places. Nothing to look at."""
@@ -5173,7 +5180,7 @@ def apply_phone_result(payload: dict) -> bool:
                 if is_owner(u):
                     owners.append(chat_id)
                 for r in u.get("requests") or []:
-                    if not _is_from(payload, is_owner, _then(u, r), r.get("nf"), r.get("auto")):
+                    if not _is_from(payload, is_owner, _then(u, r), r.get("nf"), r.get("auto")) or _other_part(r, part):
                         continue
                     created = _created(r)
                     if (r.get("kind") != kind or r.get("rid") or r.get("status") not in ("opened", "sent")
@@ -5184,7 +5191,7 @@ def apply_phone_result(payload: dict) -> bool:
                         continue  # confirmed, but the bot has not sent it yet: that answer is another form's
                     by_user.setdefault(chat_id, []).append(r)
             owners = owners or [c for c, u in users.items() if any(is_owner(_then(u, r)) for r in u.get("requests") or [])]  # (another number since)
-            _swap_late_candidates(by_user, lambda u, r: _is_from(payload, is_owner, _then(u, r), r.get("nf"), r.get("auto")), kind, first, last, when)  # approved swaps: 7 days, exact date
+            _swap_late_candidates(by_user, lambda u, r: not _other_part(r, part) and _is_from(payload, is_owner, _then(u, r), r.get("nf"), r.get("auto")), kind, first, last, when)  # approved swaps: 7 days, exact date
             same = {c: [r for r in rs if r.get("first") == first.isoformat() and r.get("last") == last.isoformat()]
                     for c, rs in by_user.items()}
             same = {c: rs for c, rs in same.items() if rs}
@@ -6431,7 +6438,7 @@ def _range_choice(chat_id, u: dict, value: str, message_id=None) -> None:
     a["one_or_multiple"] = "Multiple days"
     u["step"] = "last_day"
     u["cal_year"], u["cal_month"] = start.year, start.month
-    if message_id:
+    if message_id and not SIMPLE:  # (simple: like every other answer, in place of the newest message, else, or when Telegram refuses that, under it)
         _mark(u)
         edit_message(chat_id, message_id, _last_day_text(start),
                      _cal_kb(start.year, start.month, min_date=start, u=u))
@@ -18138,7 +18145,7 @@ def _build_id() -> str:
         return re.sub(r"[^A-Za-z0-9._-]", "", given)[:12] or "unknown"
     try:
         with open(os.path.abspath(__file__), "rb") as f:
-            return "f" + hashlib.sha1(f.read()).hexdigest()[:7]
+            return "f" + hashlib.sha1(f.read()).hexdigest()[:7].translate(str.maketrans("0123456789", "ghjkmnpqrs"))  # (letters: seven digits are hidden as a phone number)
     except Exception:  # noqa: BLE001
         return "unknown"
 
