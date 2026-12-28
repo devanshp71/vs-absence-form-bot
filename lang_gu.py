@@ -569,6 +569,8 @@ GU = {
         "કારણ થોડા શબ્દોમાં લખો, અથવા ‘રહેવા દો’ દબાવો.",
     "Please tap one of the buttons above.":
         "ઉપરનું કોઈ એક બટન દબાવો.",
+    "That shift is over.":
+        "એ શિફ્ટ પૂરી થઈ ગઈ છે.",
     "Day picked: <b>{day}</b>":
         "પસંદ કરેલો દિવસ: <b>{day}</b>",
     "First day: <b>{day}</b>\nNow tap your last day:":
@@ -769,6 +771,8 @@ GU = {
         "⬅️ પાછા",
     "{shift} (swap with {name})":
         "{shift} ({name} સાથે અદલાબદલી)",
+    "{start} to {end}":
+        "{start} થી {end}",
     "Same day, {part} instead":
         "એ જ દિવસ, {part}",
     "<b>Which shift can't you do?</b>":
@@ -1023,6 +1027,8 @@ GU = {
         "⚠️ કો-ઓર્ડિનેટર સુધી મેસેજ પહોંચ્યો નહીં. <b>કશું મોકલાયું નથી.</b> થોડી મિનિટ પછી ફરીથી હા દબાવો.",
     "⚠️ {name} said Yes to your swap, but I couldn't reach the coordinators. <b>Nothing was sent.</b> They will tap Yes again in a few minutes.":
         "⚠️ તમારી અદલાબદલી માટે {name} તરફથી હા આવી, પણ કો-ઓર્ડિનેટર સુધી મેસેજ પહોંચ્યો નહીં. <b>કશું મોકલાયું નથી.</b> તેઓ થોડી મિનિટ પછી ફરીથી હા દબાવશે.",
+    "⚠️ That is the shift you take. Pick another one.":
+        "⚠️ એ શિફ્ટ તો તમે લો છો. બીજી પસંદ કરો.",
     "OK, your swap is kept. Nothing was changed.":
         "ભલે, તમારી અદલાબદલી ચાલુ રહેશે. કશો ફેરફાર થયો નથી.",
     "OK, no swap.":
@@ -1057,6 +1063,20 @@ GU = {
         "⚠️ <b>મોકલાયું નથી.</b> હજી કોઈને જાણ થઈ નથી.",
     "⚠️ <b>Not sent.</b>":
         "⚠️ <b>મોકલાયું નથી.</b>",
+    "🤔 You're not on the schedule {when}.":
+        "🤔 શેડ્યૂલમાં તમારું નામ નથી: {when}.",
+    "<b>Was it another day?</b>":
+        "<b>બીજો કોઈ દિવસ હતો?</b>",
+    "<b>Was it another day or time?</b>":
+        "<b>બીજો કોઈ દિવસ કે સમય હતો?</b>",
+    "📅 Yes, pick again":
+        "📅 હા, ફરી પસંદ કરું",
+    "👍 No, it's right":
+        "👍 ના, આ બરાબર છે",
+    "OK. A coordinator will ask you which day.":
+        "ભલે. કયો દિવસ હતો, એ કો-ઓર્ડિનેટર તમને પૂછશે.",
+    "OK, thank you.":
+        "ભલે, આભાર.",
     "<b>Cancel this swap?</b>":
         "<b>આ અદલાબદલી રદ કરવી છે?</b>",
     "❌ Yes, cancel it":
@@ -1167,6 +1187,54 @@ GU = {
         "ભલે, આ લિસ્ટમાંથી કાઢી નાખ્યું: {when}. તમે Submit દબાવી દીધું હોય તો તમારી રજાની જાણ મોકલાઈ ગઈ છે; એ રદ કરવા ↩️ આવીશ દબાવો. નહીંતર કશું મોકલાયું નથી.",
     "OK, removed: {when}":
         "ભલે, કાઢી નાખ્યું: {when}",
+    "Morning (9 to 2:30)":
+        "સવારે (9 થી 2:30)",
+    "Afternoon (2:30 to 8)":
+        "બપોરે (2:30 થી 8)",
+    "Morning and afternoon (9 to 8)":
+        "સવારે અને બપોરે (9 થી 8)",
+    "Vidhi":
+        "વિધિ",
+    "Site services":
+        "સાઇટ સર્વિસ",
+    "Desk":
+        "ડેસ્ક",
+    "{a} or {b}":
+        "{a} કે {b}",
+    "🙏 <b>We need help</b>":
+        "🙏 <b>મદદની જરૂર છે</b>",
+    "When can you come?":
+        "તમે ક્યારે આવી શકશો?",
+    "Can you come?":
+        "તમે આવી શકશો?",
+    "Both (9 to 8)":
+        "બંને (9 થી 8)",
+    "✅ Yes, I can come":
+        "✅ હા, આવી શકીશ",
+    "❌ No, I can't":
+        "❌ ના, નહીં અવાય",
+    "Please come: <b>{when}</b>":
+        "જરૂર આવજો: <b>{when}</b>",
+    "Where do you like to help?":
+        "તમને ક્યાં સેવા કરવી ગમશે?",
+    "✅ <b>Thank you!</b>":
+        "✅ <b>આભાર!</b>",
+    "Anywhere":
+        "ગમે ત્યાં",
+    "{shift}: we have enough people.":
+        "{shift}: પૂરતા સ્વયંસેવકો છે.",
+    "↩️ I can't after all":
+        "↩️ હવે નહીં અવાય",
+    "You can't come: {when}":
+        "તમારાથી નહીં અવાય: {when}",
+    "You told us you can't come: {when}":
+        "તમે જણાવ્યું છે કે નહીં અવાય: {when}",
+    "You are already on the schedule then. Thank you!":
+        "ત્યારે તમે શેડ્યૂલમાં છો જ. આભાર!",
+    "This is closed now. Thank you!":
+        "આ હવે બંધ છે. આભાર!",
+    "Thank you! We have enough people now.":
+        "આભાર! હવે પૂરતા સ્વયંસેવકો છે.",
     "[button] {wd}, {mon} {day}, {year}":
         "{day} {mon} {year}",
     "[button] {wd}, {mon} {day}":
