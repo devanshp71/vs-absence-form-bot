@@ -183,10 +183,10 @@ GU = {
         "માફ કરજો, તમારું નામ English અક્ષરોમાં (A થી Z) જ લઈ શકાય છે.",
     "❌ Cancel":
         "❌ રદ કરો",
-    "Type your <b>full name</b>, like: <i>Himani Patel</i>":
-        "તમારું <b>આખું નામ</b> English અક્ષરોમાં લખો, દા.ત. <i>Himani Patel</i>",
-    "Please type your <b>full name</b> (first and last) in one message.\nExample: <i>Himani Patel</i>":
-        "તમારું <b>આખું નામ</b> (નામ અને અટક) એક જ મેસેજમાં લખો.\nદા.ત. <i>Himani Patel</i>",
+    "Type your <b>full name</b>, like: <i>Asha Patel</i>":
+        "તમારું <b>આખું નામ</b> English અક્ષરોમાં લખો, દા.ત. <i>Asha Patel</i>",
+    "Please type your <b>full name</b> (first and last) in one message.\nExample: <i>Asha Patel</i>":
+        "તમારું <b>આખું નામ</b> (નામ અને અટક) એક જ મેસેજમાં લખો.\nદા.ત. <i>Asha Patel</i>",
     "Please type just your <b>last name</b>.\nExample: <i>Patel</i>":
         "ફક્ત તમારી <b>અટક</b> લખો.\nદા.ત. <i>Patel</i>",
     "Let me type my full name":
@@ -517,6 +517,26 @@ GU = {
         "<b>રદ કરવા કે બદલવા માટે તેના પર દબાવો.</b>",
     "You have no upcoming absences.":
         "આવનારા દિવસોમાં તમારી કોઈ રજા નથી.",
+    "🔒 Your info is used only for the seva schedule. Details: /privacy":
+        "🔒 તમારી માહિતી ફક્ત સેવાના શેડ્યૂલ માટે વપરાય છે. વધુ માહિતી: /privacy",
+    "🔒 <b>Your info</b>\n\n<b>What:</b> your name, phone, side, Telegram ID, and the days, swaps and any reason you give. Your email, only if you give it.\n<b>Why:</b> only for the seva schedule.\n<b>Who sees it:</b> the coordinators and the people who run this bot. In a swap, the other volunteer sees your name and shift.\n<b>Where:</b> BAPS Microsoft 365, this bot's server (Railway) and Telegram.\n<b>How long:</b> old requests leave this bot about 2 months after the day; your details after a year without use. Coordinators keep their own records.\n\nPlease don't write medical details.":
+        "🔒 <b>તમારી માહિતી</b>\n\n<b>શું:</b> તમારું નામ, ફોન નંબર, વિભાગ, Telegram ID, અને તમે જણાવેલી રજા, અદલાબદલી તથા કારણ (જો આપો તો). ઈમેલ, જો તમે આપો તો જ.\n<b>શા માટે:</b> ફક્ત સેવાના શેડ્યૂલ માટે.\n<b>કોણ જોઈ શકે:</b> કો-ઓર્ડિનેટર અને આ બોટ ચલાવનાર. અદલાબદલીમાં બીજા સ્વયંસેવકને તમારું નામ અને શિફ્ટ દેખાય છે.\n<b>ક્યાં:</b> BAPS Microsoft 365, આ બોટનું સર્વર (Railway) અને Telegram.\n<b>કેટલો સમય:</b> જૂની વિનંતીઓ એ દિવસ પછી લગભગ 2 મહિને આ બોટમાંથી નીકળી જાય છે, અને એક વર્ષ સુધી બોટ ન વાપરો તો તમારી વિગતો પણ. કો-ઓર્ડિનેટર પાસે એમની નોંધ રહે છે.\n\nમહેરબાની કરીને બીમારીની વિગતો ન લખશો.",
+    "<b>Delete your info from this bot?</b>\n\nWhat you already reported <b>stays with the coordinators</b>. To change it later, ask a coordinator.\nSafety copies go after about a week. Your name in an old swap goes about 2 months after that day.":
+        "<b>આ બોટમાંથી તમારી માહિતી કાઢી નાખવી છે?</b>\n\nતમે અત્યાર સુધી જણાવેલું <b>કો-ઓર્ડિનેટર પાસે રહેશે</b>. પછી ફેરફાર કરવો હોય તો કો-ઓર્ડિનેટરને કહો.\nસાચવેલી નકલો લગભગ એક અઠવાડિયામાં નીકળી જશે. જૂની અદલાબદલીમાં તમારું નામ એ દિવસ પછી લગભગ 2 મહિને નીકળી જશે.",
+    "Something is still open: a request, a swap, or a day you offered to help. Cancel it first, or wait until that day is over.":
+        "હજી કંઈક બાકી છે: વિનંતી, અદલાબદલી, અથવા મદદ માટે હા પાડેલો દિવસ. પહેલાં એને રદ કરો, અથવા એ દિવસ વીતે ત્યાં સુધી રાહ જુઓ.",
+    "✅ <b>Your info is deleted from this bot.</b>\nTo use it again, send /start.\nTo clear this chat too, delete it in Telegram.":
+        "✅ <b>આ બોટમાંથી તમારી માહિતી કાઢી નાખી છે.</b>\nફરી વાપરવા માટે /start મોકલો.\nઆ ચેટ પણ કાઢવી હોય તો Telegram માં એને ડિલીટ કરો.",
+    "⚠️ <b>Not deleted.</b> Please try again later.":
+        "⚠️ <b>માહિતી કાઢી શકાઈ નથી.</b> થોડી વાર પછી ફરી પ્રયત્ન કરો.",
+    "🗑 Delete my info":
+        "🗑 મારી માહિતી કાઢી નાખો",
+    "🗑 Yes, delete":
+        "🗑 હા, કાઢી નાખો",
+    "🔒 Privacy":
+        "🔒 ગોપનીયતા",
+    "Your info and privacy":
+        "તમારી માહિતી અને ગોપનીયતા",
     "👤 My details":
         "👤 મારી વિગતો",
     "From {day}":
