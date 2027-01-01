@@ -533,7 +533,7 @@ def load_users() -> None:
       4. users.json is overwritten by the next save ONLY IF step 1 succeeded.
          If the copy could not be made, users.json is left alone for the whole
          run and saves go to users.json.recovery, which the next start reads.
-    The .bad-* copies are never deleted by the bot.
+    The .bad-* copies are kept PRUNE_REQUEST_DAYS (backup_state), then deleted: they hold names and numbers.
 
     Entries that are not volunteers (non-numeric keys, records that are not
     objects) are skipped, kept in _state_aside and written back untouched."""
@@ -782,6 +782,7 @@ def reset_answers(u: dict) -> None:
     u["step"] = "entry"
     u["answers"] = {}
     u.pop("_np", None)
+    u.pop("_erase", None)  # (Delete my info: anything else they do ends the question)
     u.pop("_cancel", None)
     u.pop("_cancels", None)
     u.pop("_change", None)
@@ -801,8 +802,8 @@ def reset_answers(u: dict) -> None:
 
 def _clean_name(text: str) -> str:
     """Trim, collapse spaces, drop emoji / symbols / digits, and fix the
-    casing of words typed all-lowercase or ALL-CAPS ('himani Patel' ->
-    'Himani Patel'). Words already in mixed case are left alone."""
+    casing of words typed all-lowercase or ALL-CAPS ('asha Patel' ->
+    'Asha Patel'). Words already in mixed case are left alone."""
     import unicodedata
     out = []
     for ch in str(text or ""):
@@ -890,8 +891,8 @@ def _too_short(part: str) -> bool:
 
 
 def split_full_name(text: str):
-    """'Himani Patel' -> ('Himani', 'Patel'); one word -> (word, '');
-    'Patel, Himani' (comma) -> ('Himani', 'Patel')."""
+    """'Asha Patel' -> ('Asha', 'Patel'); one word -> (word, '');
+    'Patel, Asha' (comma) -> ('Asha', 'Patel')."""
     raw = str(text or "")
     if raw.count(",") == 1:
         left, right = (_clean_name(p) for p in raw.split(","))
@@ -907,8 +908,8 @@ def split_full_name(text: str):
 
 def last_name_from(text: str, first: str) -> str:
     """Last name out of whatever was typed at 'your last name?'. Someone who
-    types their full name again ('Himani Patel', 'Patel Himani' or
-    'Patel, Himani') still ends up as 'Patel'."""
+    types their full name again ('Asha Patel', 'Patel Asha' or
+    'Patel, Asha') still ends up as 'Patel'."""
     words = _clean_name(text).split()
     first_words = _clean_name(first).casefold().split()
     n = len(first_words)
@@ -921,7 +922,7 @@ def last_name_from(text: str, first: str) -> str:
 
 def tidy_name(u: dict) -> bool:
     """Repair a doubled last name saved by the old two-question flow
-    ('Himani Patel' + 'Patel' -> 'Himani' + 'Patel'). True when changed."""
+    ('Asha Patel' + 'Patel' -> 'Asha' + 'Patel'). True when changed."""
     first, last = _clean_name(u.get("first_name")), _clean_name(u.get("last_name"))
     words = first.split()
     if last and len(words) >= 2 and words[-1].casefold() == last.casefold():
@@ -967,10 +968,10 @@ def _with_note(note: str, text: str) -> str:
 def ask_full_name(chat_id, u: dict, note: str = "") -> None:
     u["step"] = "full_name"
     if SIMPLE:
-        send_message(chat_id, _with_note(note, T("Type your <b>full name</b>, like: <i>Himani Patel</i>")), _signup_kb(u, []))
+        send_message(chat_id, _with_note(note, T("Type your <b>full name</b>, like: <i>Asha Patel</i>")), _signup_kb(u, []))
         return
     send_message(chat_id, _with_note(note, T("Please type your <b>full name</b> (first and last) in one message.\n"
-                                             "Example: <i>Himani Patel</i>") + _name_hint()), _signup_kb(u, []))
+                                             "Example: <i>Asha Patel</i>") + _name_hint()), _signup_kb(u, []))
 
 
 def ask_last_name_typed(chat_id, u: dict, first: str, note: str = "") -> None:
@@ -994,7 +995,7 @@ def ask_name_check(chat_id, u: dict, first: str, last: str, note: str = "") -> N
     )
 
 
-# Words that make two typed words something else than a name ("sick today", "thank you", "I'm Himani").
+# Words that make two typed words something else than a name ("sick today", "thank you", "I'm Asha").
 _NOT_IN_NAMES = set("""i im am my me name names is the a to not can cant come coming sick today tomorrow hello hi hey thanks thank you your good
     morning afternoon evening night day help what who how why when where please sorry ok okay yes no swap shift absent absence change
     phone number menu back bhaiyo bheno bhai ben side first last full type test and or""".split())
@@ -1206,6 +1207,7 @@ def ensure_webhook() -> None:
 _CMD_MENU = N("Menu")
 _CMD_START = N("Start / show the menu")
 _CMD_LANG = N("Language / ભાષા")
+_CMD_PRIVACY = N("Your info and privacy")
 _CMD_TODO = N("What is waiting for a coordinator")
 
 
@@ -1220,7 +1222,8 @@ def ensure_commands() -> int:
     done = 0
     for lang in ("en", "gu") if GUJARATI_ENABLED else ("en",):
         with use_lang(lang):
-            cmds = [{"command": "start", "description": T_dyn(_CMD_START)}, {"command": "menu", "description": T_dyn(_CMD_MENU)}]
+            cmds = [{"command": "start", "description": T_dyn(_CMD_START)}, {"command": "menu", "description": T_dyn(_CMD_MENU)},
+                    {"command": "privacy", "description": T_dyn(_CMD_PRIVACY)}]
             if GUJARATI_ENABLED:
                 cmds.append({"command": "language", "description": T_dyn(_CMD_LANG)})
         payload = {"commands": cmds, "scope": {"type": "all_private_chats"}}
@@ -2228,7 +2231,7 @@ def _greeting(u: dict) -> str:
     """The first greeting. Until a volunteer has chosen a language it ends
     with one line in Gujarati that says how to get Gujarati (the only
     bilingual screen)."""
-    text = T_dyn(GREETING)
+    text = T_dyn(GREETING) + "\n\n" + T_dyn(PRIVACY_LINE)
     if GUJARATI_ENABLED and "lang" not in u and current_lang() == "en":
         hint = "" if SIMPLE else getattr(i18n.lang_gu, "FIRST_GREETING_HINT", "")  # (simple: the 🌐 ગુજરાતી key is right there)
         if hint:
@@ -2374,7 +2377,7 @@ def ask_name_step(chat_id, u: dict, from_user=None) -> None:
     last = _clean_name(from_user.get("last_name"))
     words = first.split()
     if last and len(words) >= 2 and words[-1].casefold() == last.casefold():
-        first = " ".join(words[:-1])  # 'Himani Patel' + 'Patel'
+        first = " ".join(words[:-1])  # 'Asha Patel' + 'Patel'
     if _too_short(first) or len(f"{first} {last}") > NAME_MAX or typed_yes(first) or typed_no(first):
         first = last = ""
     if _other_script(first) or _other_script(last):
@@ -2440,9 +2443,159 @@ def show_profile(chat_id, u: dict) -> None:
         chat_id,
         T("Name: <b>{name}</b>\nPhone: …{last4}\nSide: {side}\n\nDo you want to change these?",
           name=name, last4=_phone4(u.get('phone')), side=_side_name(u.get('side'))),
-        kb([[(T("Yes, change them"), "profile:reset")], [(T("No, go back"), "latest:menu:")]]
+        kb([[(T("Yes, change them"), "profile:reset")], [(T("No, go back"), "latest:menu:")], [(T("🔒 Privacy"), "profile:privacy")]]
            + ([[_lang_btn()]] if GUJARATI_ENABLED else [])),
     )
+
+
+# ---- privacy (Jan 1 2027, a tester asked where the data stays) --------------------------------------------------
+# /privacy: what is kept, where, who sees it. "Delete my info": this bot forgets the volunteer. The schedule, its log and the
+# coordinators' posts are theirs and stay. What the bot still holds afterwards (daily copies, the other half of an old swap,
+# closed to-dos) ends by itself, at most PRUNE_REQUEST_DAYS after its day; an open to-do stays until a coordinator closes it.
+try:
+    PROFILE_IDLE_DAYS = int(os.environ.get("PROFILE_IDLE_DAYS", "").strip() or 365)  # 0 = never
+except ValueError:
+    PROFILE_IDLE_DAYS = 365
+ERASE_ASKED = datetime.timedelta(minutes=10)  # the Yes button works this long: an old message never deletes anything
+_PRIVACY_WORDS = ("privacy", "my data", "my info")
+_ERASE_WORDS = ("delete my info", "delete my data", "delete my information", "delete my account", "forget me")
+PRIVACY_LINE = N("🔒 Your info is used only for the seva schedule. Details: /privacy")
+PRIVACY_TEXT = N(
+    "🔒 <b>Your info</b>\n\n"
+    "<b>What:</b> your name, phone, side, Telegram ID, and the days, swaps and any reason you give. Your email, only if you give it.\n"
+    "<b>Why:</b> only for the seva schedule.\n"
+    "<b>Who sees it:</b> the coordinators and the people who run this bot. In a swap, the other volunteer sees your name and shift.\n"
+    "<b>Where:</b> BAPS Microsoft 365, this bot's server (Railway) and Telegram.\n"
+    "<b>How long:</b> old requests leave this bot about 2 months after the day; your details after a year without use. Coordinators keep their own records.\n\n"
+    "Please don't write medical details.")
+ERASE_TEXT = N(
+    "<b>Delete your info from this bot?</b>\n\n"
+    "What you already reported <b>stays with the coordinators</b>. To change it later, ask a coordinator.\n"
+    "Safety copies go after about a week. Your name in an old swap goes about 2 months after that day.")
+ERASE_OPEN = N("Something is still open: a request, a swap, or a day you offered to help. "
+               "Cancel it first, or wait until that day is over.")
+ERASE_DONE = N("✅ <b>Your info is deleted from this bot.</b>\nTo use it again, send /start.\n"
+               "To clear this chat too, delete it in Telegram.")
+ERASE_FAILED = N("⚠️ <b>Not deleted.</b> Please try again later.")
+
+
+def show_privacy(chat_id, u: dict, from_user=None) -> None:
+    signed = has_profile(u)
+    if "_np" in u:  # a half-done change of the details is dropped; the saved ones were never touched
+        keyboard_up = u.get("step") in ("phone", "phone_check")
+        for key in ("_np", "_guess_first", "_guess_last", "_guess_phone"):
+            u.pop(key, None)
+        if keyboard_up:
+            _key_away(chat_id)
+    if signed:
+        reset_answers(u)
+    rows = [[(T("🗑 Delete my info"), "profile:delete")]] if signed else []
+    send_message(chat_id, T_dyn(PRIVACY_TEXT), kb(rows + ([[_menu_btn()]] if signed else [])) if rows else None)
+    if not signed:
+        resume_signup(chat_id, u, from_user)  # (the question they were at)
+
+
+def _erase_blocked(chat_id, u: dict) -> bool:
+    """Something other people or the schedule still wait for. Caller holds _req_lock."""
+    for r in u.get("requests") or []:
+        if _rec_dates(r)[1] is None or _rec_over(r):
+            continue
+        if _nf_on(r) and not r.get("hand") or (r.get("nf") or {}).get("s") == "wait" or (r.get("re") or {}).get("s") in ("wait", "sent"):
+            return True
+        if r.get("status") == "sent" and not r.get("rid") and not r.get("hand"):
+            return True
+        if r.get("status") == "pending" and not r.get("pend_esc"):
+            return True
+    if unsent_forms(u) or _approved_unsent(u):
+        return True
+    if any(_trade_open(t) for t in (u.get("trades") or {}).values() if isinstance(t, dict)) or _open_questions(chat_id):
+        return True
+    swaps = [(chat_id, rec) for rec in (u.get("approvals") or {}).values()] + [(a, rec) for a, _a, _aid, rec in _partner_swaps(chat_id)]
+    for owner, rec in swaps:
+        if isinstance(rec, dict) and _undo_open(rec):
+            return True  # (the coordinator may still take their tap back: ten minutes)
+        if not isinstance(rec, dict) or rec.get("status") not in ("pending", "approved"):
+            continue
+        days = [d for d in (_parse_mdy(str(x or "")) for p in _swap_people(owner, rec) for x in (p["day"], p["take"][0])) if d]
+        if any(d >= _today() for d in days) and (_swap_in_use(rec) or not rec.get("back")):
+            return True
+    for n in _needs().values():
+        e = n.get("to", {}).get(str(chat_id)) or {}
+        for h in _need_live(n):
+            j = (e.get("jobs") or {}).get(h) or {}
+            if h in (e.get("yes") or ()) or j.get("s") == "sent" or j.get("has") is not False and j and not j.get("todo"):
+                return True
+    return False
+
+
+def _forget_user(chat_id) -> None:
+    """Everything this bot keeps under this volunteer's own record. Caller holds _req_lock and _lock."""
+    u = users.pop(chat_id, None) or {}
+    for r in u.get("requests") or []:
+        _ref_index.pop(r.get("ref"), None)
+    for name, index in (("approvals", _appr_index), ("trades", _trade_index)):
+        for key in u.get(name) or {}:
+            index.pop(key, None)
+    for box in (_prev_contact, _contact_at, _next_lead, _seen_at, _albums):
+        box.pop(chat_id, None)
+
+
+def ask_erase(chat_id, u: dict) -> None:
+    reset_answers(u)
+    with _req_lock:
+        blocked = _erase_blocked(chat_id, u)
+    if blocked:
+        u.pop("_erase", None)
+        send_message(chat_id, T_dyn(ERASE_OPEN), kb([[(T_dyn(MENU_MINE), "mine:list")], [_menu_btn()]]))
+        return
+    u["_erase"] = _utcnow().isoformat(timespec="seconds")
+    send_message(chat_id, T_dyn(ERASE_TEXT), kb([[(T("No, go back"), "latest:menu:")], [(T("🗑 Yes, delete"), "profile:erase")]]))
+
+
+def erase_user(chat_id, u: dict) -> None:
+    asked = _when(u.pop("_erase", None))
+    if asked is None or not datetime.timedelta(0) <= _utcnow() - asked <= ERASE_ASKED:
+        ask_erase(chat_id, u)  # an old button, or a second tap: asked (again), never done
+        return
+    pin, done, failed, test = (u.get("_pin") or {}).get("mid"), T_dyn(ERASE_DONE), T_dyn(ERASE_FAILED), None
+    with _req_lock:
+        if _erase_blocked(chat_id, u):
+            test = "open"
+        else:
+            with _lock:
+                queue = [i for i in _group_pending if i.get("chat") == chat_id]
+                _group_pending[:] = [i for i in _group_pending if i.get("chat") != chat_id]
+                _forget_user(chat_id)
+    if test:
+        ask_erase(chat_id, u)
+        return
+    if not save_users(sync=True):
+        with _req_lock:
+            with _lock:
+                users[chat_id] = u
+                _group_pending.extend(queue)
+            rebuild_ref_index()
+        send_message(chat_id, failed, _menu_kb())
+        return
+    if pin:  # the pinned form has their name and number filled in
+        call("unpinChatMessage", {"chat_id": chat_id, "message_id": pin})
+        if not (call("deleteMessage", {"chat_id": chat_id, "message_id": pin}) or {}).get("ok"):
+            call("editMessageText", {"chat_id": chat_id, "message_id": pin, "text": "🔒", "reply_markup": {"inline_keyboard": []}})
+    call("sendMessage", {"chat_id": chat_id, "text": _tag(done), "parse_mode": "HTML"})  # (straight out: send_message would start a new record)
+    logger.info("A volunteer deleted their info")
+
+
+def _idle_profile(chat_id, u: dict, today) -> bool:
+    """Signed up, not seen for PROFILE_IDLE_DAYS, and nothing left of theirs. Caller holds _req_lock."""
+    if PROFILE_IDLE_DAYS <= 0 or not has_profile(u):
+        return False
+    try:
+        idle = (today - datetime.date.fromisoformat(u.get("last_seen"))).days
+    except (TypeError, ValueError):
+        u["last_seen"] = today.isoformat()  # unknown: it starts now
+        return False
+    return idle > PROFILE_IDLE_DAYS and not any(u.get(k) for k in ("requests", "approvals", "trades", "_aside")) and not _erase_blocked(chat_id, u)
+
 
 
 def _key_away(chat_id, line="") -> None:
@@ -5589,7 +5742,7 @@ def _coming_after_all(u: dict, r: dict) -> bool:
 
 
 def _name_line(rec: dict) -> str:
-    """"👤 Jalpa Jhala" under what they read, when it was sent with another name than the one they have now."""
+    """"👤 Asha Patel" under what they read, when it was sent with another name than the one they have now."""
     name = _other_name(rec) if SIMPLE else ""
     return f"\n👤 {_esc(name)}" if name else ""
 
@@ -11640,7 +11793,7 @@ def _my_short(a_chat, rec: dict, key: str) -> str:
 
 @english
 def _swap_tail(a_chat, rec: dict) -> str:
-    """'Jalpa Jhala · Wed, Dec 30 Morning → Afternoon' (two people: A ↔ B)."""
+    """'Asha Patel · Wed, Dec 30 Morning → Afternoon' (two people: A ↔ B)."""
     people = _swap_people(a_chat, rec)
     if len(people) == 1:
         p = people[0]
@@ -11715,7 +11868,7 @@ def _g_new(p: dict) -> str:
 
 @english
 def _g_side(name, side) -> str:
-    """'Himanee Patel (Bheno)': the side says which sheet."""
+    """'Asha Patel (Bheno)': the side says which sheet."""
     side = SIDE_SHORT.get(side, "")
     return f"{name} ({side})" if side else str(name)
 
@@ -11896,7 +12049,7 @@ def _slot_listed(a_chat, rec: dict, slot: str, kind: str) -> bool:
 
 @english
 def _slot_label(a_chat, rec: dict, part: str) -> str:
-    """The button of a list: '🟡 Approve? Himanee Patel · Wed, Dec 30' / '📝 Add Bina Shah · Sat, Jan 2'."""
+    """The button of a list: '🟡 Approve? Asha Patel · Wed, Dec 30' / '📝 Add Bina Shah · Sat, Jan 2'."""
     people = {p["key"]: p for p in _swap_people(a_chat, rec)}
     names = lambda keys: (str(people[keys[0]]["name"]) if len(keys) == 1 else  # noqa: E731
                           " ↔ ".join(str(people[k]["name"]).split(" ")[0] for k in keys))
@@ -15455,6 +15608,10 @@ def _gitems_prune(now) -> None:
         for key in old:
             if key.partition(":")[2] not in ahead:
                 close_group_todo(key, "nobody tapped Done, and the day is long past")
+    gone = (_today() - datetime.timedelta(days=PRUNE_REQUEST_DAYS)).isoformat()
+    for it in _gitems_open():
+        if str(it.get("day") or "9") < gone:
+            close_group_todo(str(it.get("key")), "That day is long over.")
     with _req_lock:
         items = _cs("items")
         for ident, it in list(items.items()):
@@ -15933,6 +16090,9 @@ def handle_command(chat_id, u, text, from_user):
         else:
             resume_signup(chat_id, u, from_user)
         return True
+    if cmd == "/privacy":
+        show_privacy(chat_id, u, from_user)
+        return True
     if cmd == "/profile":
         if not has_profile(u):
             resume_signup(chat_id, u, from_user)
@@ -15992,6 +16152,15 @@ def _word_typed(chat_id, u, text, from_user) -> bool:
 def handle_text(chat_id, u, text, from_user):
     if text.strip().lower() == "profile":
         text = "/profile"
+    words = " ".join(text.lower().split()).strip(" .!?")
+    if words in _ERASE_WORDS and has_profile(u):
+        if "_np" in u:
+            show_privacy(chat_id, u, from_user)  # (ends the change of details; its button deletes)
+        else:
+            ask_erase(chat_id, u)
+        return
+    if words in _PRIVACY_WORDS + _ERASE_WORDS:
+        text = "/privacy"
     if text.startswith("/"):
         if text.split()[:1] and text.split()[0].lower().split("@")[0] in (("/menu", "/help", "/back", "/cancel", "/stop") if SIMPLE and has_profile(u) and "_np" not in u else ("/menu",)):
             text = "/start"  # r5 vol: /menu is in the "/" list (ensure_commands)
@@ -16313,7 +16482,11 @@ def handle_callback(chat_id, u, data, from_user, message_id=None):
         return
 
     if kind == "profile":
-        if not has_profile(u):
+        if value == "privacy":
+            show_privacy(chat_id, u, from_user)
+        elif value in ("delete", "erase") and has_profile(u):
+            (ask_erase if value == "delete" else erase_user)(chat_id, u)
+        elif not has_profile(u):
             resume_signup(chat_id, u, from_user)
         elif value == "reset":
             # Change the profile: the saved one stays in place (and keeps
@@ -17720,6 +17893,10 @@ def _touch(update: dict) -> None:
     if u is not None and (chat.get("type") or "private") == "private":
         u["last_seen"] = _today().isoformat()
         _seen_at[chat["id"]] = _utcnow()
+    elif u is None:  # a coordinator who only taps in the group still uses the bot
+        who = users.get(((update.get("callback_query") or update.get("message") or {}).get("from") or {}).get("id"))
+        if who is not None:
+            who["last_seen"] = _today().isoformat()
 
 
 _BUSY = datetime.timedelta(minutes=5)
@@ -17812,6 +17989,10 @@ def prune_state() -> dict:
                     del box[key]
                     index.pop(key, None)
                     gone[name] += 1
+            if _idle_profile(chat_id, u, today):
+                _forget_user(chat_id)
+                gone["users"] += 1
+                continue
             if not has_profile(u) and not (u.get("requests") or u.get("approvals") or u.get("trades") or u.get("_aside")):
                 seen = u.get("last_seen")
                 try:
@@ -18618,6 +18799,12 @@ def backup_state() -> "str | None":
                         pass
                     raise
                 made = path
+        for old in glob.glob(glob.escape(STATE_FILE) + ".bad-*") + glob.glob(glob.escape(STATE_FILE) + RECOVERY_SUFFIX + ".used-*"):
+            try:  # a damaged file that was set aside holds names and numbers too: it does not stay for ever
+                if time.time() - os.path.getmtime(old) > PRUNE_REQUEST_DAYS * 86400:
+                    os.unlink(old)
+            except OSError:
+                pass
         for old in _backup_files()[:-BACKUP_KEEP]:
             try:
                 os.unlink(old)
@@ -19892,7 +20079,7 @@ def _need_tap(chat_id, data: str, message_id) -> str:
     what, nid, arg = (data.split(":") + ["", "", ""])[1:4]
     with _req_lock:
         need = _needs().get(nid)
-        e = (need or {}).get("to", {}).get(str(chat_id))
+        e = (need or {}).get("to", {}).get(str(chat_id)) if has_profile(users.get(chat_id) or {}) else None
         if e is not None:
             if not e.get("mid") or message_id > e["mid"]:
                 e.update(mid=message_id, k=None)  # (the bot went down while it was sent)
