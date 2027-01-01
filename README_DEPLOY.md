@@ -227,3 +227,8 @@ If the volume itself is gone: attach a new one at `DATA_DIR`, put a copy there t
   `RAILWAY_GIT_COMMIT_SHA`).
 - Railway volumes: https://docs.railway.com/reference/volumes (downtime on redeploy; no replicas; Hobby 5 GB).
 - UptimeRobot pricing: https://uptimerobot.com/pricing
+
+## 10. Privacy (v5.9)
+- `/privacy` (also in "My details") says what is kept, where, who sees it and for how long. `Delete my info` removes the volunteer from this bot; the schedule, its log and the coordinators' posts stay. It is refused while a request, a swap or a help day is still open.
+- `PROFILE_IDLE_DAYS` (default 365, 0 = never): a signed-up volunteer who has not used the bot that long, and has nothing open, is removed and signs up again next time.
+- Set-aside damaged files (`users.json.bad-*`, `.recovery.used-*`) are deleted after 60 days.
