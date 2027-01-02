@@ -332,7 +332,7 @@ if SIMPLE:
 # The message changes under the finger: a second tap that lands on the NEW buttons this soon was meant for the old ones.
 EDIT_GUARD_SECONDS = 0.8
 # A slow second tap (about a second later) is no harm on a question, but these act at once: 2.5 times as long.
-_ACTS_AT_ONCE = ("swstop:", "swundo:", "swdrop:", "swcancel:", "swok:go", "trade:yes:", "trade:nosure:", "trade:cancel:",
+_ACTS_AT_ONCE = ("swstop:", "swundo:", "swdrop:", "swcancel:", "swok:go", "swhow:go", "trade:yes:", "trade:nosure:", "trade:cancel:",
                  "trade:out:", "unsent:", "fc:", "change:none:", "appr:", "nf:", "wd:", "need:off:", "need:back:")
 
 SIDE_LABELS = {"e": "E-Side (Bhaiyo)", "i": "I-Side (Bheno)"}
@@ -3286,7 +3286,7 @@ def ask_part_of_day(chat_id):
             if chat_id in _next_lead:
                 lead = ""
         send_message(chat_id, lead + T("<b>Which part of the day?</b>") + "\n" + _nice(day),
-                     kb(rows + ([] if len(rows) < 3 else [[(T("🕕 I'll come later that day"), "part:after")]]) + more + [_nav_row(u)]))
+                     kb(rows + more + ([] if len(rows) < 3 else [[(T("🕕 I'll come later that day"), "part:after")]]) + [_nav_row(u)]))
         return
     send_message(
         chat_id,
@@ -9137,8 +9137,9 @@ def ask_swap_how(chat_id, u):
         for k in ("who", "who_name", "solo"):
             sw.pop(k, None)
         u["step"] = "swap_how"
-        send_message(chat_id, T("<b>Are you swapping with someone?</b>"),
-                     kb([[(T("👥 Yes, pick them"), "swhow:person")], [(T("🙋 No, it's just me"), "swhow:solo")],
+        # v5.11: no question of its own. Confirm sends it (just them); the second button is for a swap with somebody.
+        send_message(chat_id, T("<b>Is this right?</b>") + "\n" + _swap_two(sw),
+                     kb([[(T("✅ Confirm · just me"), "swhow:go")], [(T("👥 With another volunteer"), "swhow:person")],
                          [(T_dyn(BACK), "swhow:back")]]))
         return
     sw = u["_swap"]
@@ -10634,7 +10635,8 @@ def _who_typed(chat_id, u, text) -> None:
     if not phone:
         digits = any(ch in "0123456789" for ch in i18n.gu_digits(text))
         _who_again(chat_id, u, T("Please type the full phone number, all 10 digits, like <b>929 555 0100</b>.") if digits else
-                   "" if SIMPLE else T("Tap <b>👥 Choose from my contacts</b> at the bottom of the screen, or type their phone number."))
+                   T("I need their <b>phone number</b>, not their name.") if SIMPLE else
+                   T("Tap <b>👥 Choose from my contacts</b> at the bottom of the screen, or type their phone number."))
         return
     _who_phone(chat_id, u, _phone_key(phone))
 
@@ -11320,8 +11322,13 @@ def handle_swap_callback(chat_id, u, kind, value, message_id=None):
         _swap_ok_tap(chat_id, u, value)
         return
     if kind == "swhow":
-        if step != "swap_how" or not _swap_ready(sw) or value not in ("person", "solo", "back"):
+        if step != "swap_how" or not _swap_ready(sw) or value not in ("person", "solo", "back", "go"):
             _swap_stale(chat_id, u)
+            return
+        if value == "go":  # v5.11: ✅ Confirm on the last screen = "just me" + Confirm of before
+            sw.pop("who", None)
+            u["step"] = "swap_ok"
+            _swap_ok_tap(chat_id, u, "go")
             return
         if value == "back":
             if sw["want_day"] == sw["give_day"] or SIMPLE and len(_parts_left(_parse_mdy(sw["want_day"]))) < 2:

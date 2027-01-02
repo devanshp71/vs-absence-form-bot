@@ -817,6 +817,12 @@ GU = {
         "<b>કોઈની સાથે અદલાબદલી કરો છો?</b>",
     "👥 Yes, pick them":
         "👥 હા, પસંદ કરું",
+    "✅ Confirm · just me":
+        "✅ હા, બરાબર છે · ફક્ત હું",
+    "👥 With another volunteer":
+        "👥 બીજા સ્વયંસેવક સાથે",
+    "I need their <b>phone number</b>, not their name.":
+        "મારે તેમનો <b>ફોન નંબર</b> જોઈએ, નામ નહીં.",
     "🙋 No, it's just me":
         "🙋 ના, ફક્ત હું જ",
     "<b>Step 3 of 3.</b>\n🔴 You give up: <b>{give}</b>\n🟢 You take: <b>{take}</b>\n\nIs another volunteer swapping shifts with you?":
