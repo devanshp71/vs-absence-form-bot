@@ -373,8 +373,8 @@ GU = {
         "🕕 તે દિવસે મોડેથી આવીશ",
     "I can come later that day":
         "તે દિવસે મોડેથી આવીશ",
-    "<b>What time will you come?</b>\nTap the closest time.":
-        "<b>કેટલા વાગ્યે આવશો?</b>\nસૌથી નજીકનો સમય દબાવો.",
+    "<b>What time will you come?</b>\nTap the closest time, or type it, like 2:30.":
+        "<b>કેટલા વાગ્યે આવશો?</b>\nસૌથી નજીકનો સમય દબાવો, અથવા લખો, જેમ કે 2:30.",
     "<b>What time will you come?</b>\nType it, like 6pm.":
         "<b>કેટલા વાગ્યે આવશો?</b>\nઅહીં લખો, દા.ત. 6pm.",
     "From what time can you come? (e.g. 6pm)":

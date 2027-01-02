@@ -3312,7 +3312,7 @@ def ask_time_text(chat_id):
     rows = [[_same_btn(kept, "time:same")]] if kept else []  # typed before they went back
     if SIMPLE:
         times = _times_left(u)
-        send_message(chat_id, T("<b>What time will you come?</b>\nTap the closest time.") if times
+        send_message(chat_id, T("<b>What time will you come?</b>\nTap the closest time, or type it, like 2:30.") if times
                      else T("<b>What time will you come?</b>\nType it, like 6pm."),
                      kb([[(t, f"time:{t}") for t in times[i:i + 3]] for i in range(0, len(times), 3)] + ([] if kept in times else rows) + [_nav_row(u)]))
         return
@@ -8119,6 +8119,8 @@ def _typed_time(text, day) -> "str | None":
     t = _norm(text)
     if re.fullmatch(r"(?:[01]\d|2[1-3])[0-5]\d", t):  # 1730 (not 2027)
         return t
+    if re.fullmatch(r"[1-9][0-5]\d", t):  # v5.11.2: 230 = 2:30 (the colon left out)
+        return f"{t[0]}:{t[1:]}"
     sure = lambda m: re.search(r"[:.]\s*\d|m\b", m.group(0))  # noqa: E731 (5:30, 5pm; a bare 5 is not enough next to a date)
     clock = [m for m in _CLOCK_RE.finditer(t) if sure(m)]
     alone = re.fullmatch(r"\d{1,2}(?:\s*(?:-|–|to|or)\s*\d{1,2})?", t)
