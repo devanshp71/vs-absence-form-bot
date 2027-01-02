@@ -3295,7 +3295,7 @@ def ask_part_of_day(chat_id):
     )
 
 
-SIMPLE_TIMES = {f"{(h - 1) % 12 + 1}{'am' if h < 12 else 'pm'}": h for h in range(9, 21)}  # 9am to 8pm, a button each: nobody has to type
+SIMPLE_TIMES = {f"{(h - 1) % 12 + 1}{'am' if h < 12 else 'pm'}": h for h in range(9, 19)}  # 9am to 6pm (the campus closes at 8), a button each: nobody has to type
 
 
 def _times_left(u: dict) -> list:
